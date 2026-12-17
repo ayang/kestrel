@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>bundleid</key>
+  <string>dev.kestrel.alfred-compat-sample</string>
+  <key>name</key>
+  <string>Fruit Finder (Alfred-compat sample)</string>
+  <key>version</key>
+  <string>1.0.0</string>
+  <key>description</key>
+  <string>A small Alfred workflow that demonstrates a bash Script Filter feeding a clipboard action. Import it with Kestrel to try the compatibility layer.</string>
+  <key>createdby</key>
+  <string>Kestrel examples</string>
+  <key>readme</key>
+  <string>Type `fruit` to list fruits, keep typing to filter, press Enter to copy the fruit name.</string>
+  <key>objects</key>
+  <array>
+    <dict>
+      <key>uid</key>
+      <string>FILTER</string>
+      <key>type</key>
+      <string>alfred.workflow.input.scriptfilter</string>
+      <key>version</key>
+      <integer>3</integer>
+      <key>config</key>
+      <dict>
+        <key>keyword</key>
+        <string>fruit</string>
+        <key>title</key>
+        <string>Fruit Finder</string>
+        <key>subtext</key>
+        <string>Search the fruit basket</string>
+        <key>runningsubtext</key>
+        <string>Looking for fruit…</string>
+        <key>withspace</key>
+        <true/>
+        <key>argumenttype</key>
+        <integer>1</integer>
+        <key>type</key>
+        <integer>0</integer>
+        <key>script</key>
+        <string>python3 filter.py "$1"</string>
+        <key>scriptargtype</key>
+        <integer>1</integer>
+        <key>scriptfile</key>
+        <string></string>
+        <key>escaping</key>
+        <integer>0</integer>
+        <key>alfredfiltersresults</key>
+        <false/>
+        <key>queuedelaymode</key>
+        <integer>0</integer>
+        <key>queuedelaycustom</key>
+        <integer>3</integer>
+      </dict>
+    </dict>
+    <dict>
+      <key>uid</key>
+      <string>COPY</string>
+      <key>type</key>
+      <string>alfred.workflow.output.clipboard</string>
+      <key>version</key>
+      <integer>1</integer>
+      <key>config</key>
+      <dict>
+        <key>text</key>
+        <string>{query}</string>
+      </dict>
+    </dict>
+  </array>
+  <key>connections</key>
+  <dict>
+    <key>FILTER</key>
+    <array>
+      <dict>
+        <key>destinationuid</key>
+        <string>COPY</string>
+        <key>modifiers</key>
+        <integer>0</integer>
+        <key>modifiersubtext</key>
+        <string></string>
+        <key>vitoclose</key>
+        <false/>
+      </dict>
+    </array>
+  </dict>
+  <key>variables</key>
+  <dict/>
+  <key>disabled</key>
+  <false/>
+</dict>
+</plist>

@@ -1,0 +1,1027 @@
+//! Pure search composition for built-in features and applications/files.
+//!
+//! Workflow triggers and asynchronous script filters are orchestrated by the
+//! application layer; this module turns the current indexes and query into a
+//! ranked, render-ready list without touching the UI or spawning processes.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::config::{Config, Snippet};
+use crate::fileindex::{display_path, FileIndex};
+use crate::fuzzy;
+use crate::model::{
+    Action, ItemKind, LauncherItem, SettingsTab, SystemCommand, WorkflowResultItem,
+    WorkflowSelection,
+};
+use crate::platform::apps::AppEntry;
+use crate::platform::clipboard::ClipboardHistory;
+use crate::usage::UsageStore;
+use crate::util::{human_age, truncate_chars};
+use crate::workflows::model::{percent_encode, Workflow};
+
+pub const SETTINGS_KEYWORDS: [&str; 2] = ["settings", "preferences"];
+
+#[derive(Clone, Debug, Default)]
+pub struct CoreSearchResult {
+    pub items: Vec<LauncherItem>,
+    /// Short label for the result list header.
+    pub section: String,
+}
+
+fn split_keyword<'a>(query: &'a str, keyword: &str) -> Option<&'a str> {
+    if keyword.is_empty() {
+        return None;
+    }
+    let query_trimmed = query.trim_start();
+    let lower = query_trimmed.to_lowercase();
+    if lower == keyword.to_lowercase() {
+        return Some("");
+    }
+    if !lower.starts_with(&keyword.to_lowercase()) {
+        return None;
+    }
+    let index = query_trimmed
+        .char_indices()
+        .nth(keyword.chars().count())
+        .map(|(index, _)| index)
+        .unwrap_or(query_trimmed.len());
+    let rest = &query_trimmed[index..];
+    if rest.chars().next().is_some_and(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn truncate_title(text: &str, max_chars: usize) -> String {
+    truncate_chars(
+        &text.split_whitespace().collect::<Vec<_>>().join(" "),
+        max_chars,
+    )
+}
+
+/// Compose built-in results for a query. Workflow keywords should be checked by
+/// the caller first.
+pub fn core_search(
+    query: &str,
+    config: &Config,
+    apps: &[AppEntry],
+    files: &FileIndex,
+    usage: &UsageStore,
+    clipboard: &ClipboardHistory,
+    snippets: &[Snippet],
+) -> CoreSearchResult {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return empty_query_results(config, apps, usage);
+    }
+
+    // Explicit shell command box.
+    if let Some(command) = trimmed.strip_prefix('>') {
+        let command = command.trim();
+        if command.is_empty() {
+            return CoreSearchResult {
+                items: vec![info_item(
+                    "shell:empty",
+                    "Run a shell command",
+                    "Type a command after >",
+                )],
+                section: "Shell".into(),
+            };
+        }
+        let item = LauncherItem::new(
+            "shell:command",
+            format!("Run in shell: {}", truncate_title(command, 64)),
+            "Press Enter to run this command with your default shell",
+            ItemKind::Command,
+            Action::RunShell(command.to_string()),
+        )
+        .with_badge("SHELL")
+        .with_copy_text(command.to_string());
+        return CoreSearchResult {
+            items: vec![item],
+            section: "Shell".into(),
+        };
+    }
+
+    // File search keywords.
+    for (keyword, reveal) in [("open", false), ("find", true)] {
+        if let Some(rest) = split_keyword(trimmed, keyword) {
+            return file_results(rest, reveal, config, files, &format!("Files · {keyword}"));
+        }
+    }
+
+    // Clipboard history.
+    if let Some(rest) = split_keyword(trimmed, &config.clipboard_keyword) {
+        return clipboard_results(rest, config, clipboard);
+    }
+
+    // Snippets.
+    if let Some(rest) = split_keyword(trimmed, &config.snippet_keyword) {
+        return snippet_results(rest, snippets);
+    }
+
+    // Settings.
+    if SETTINGS_KEYWORDS
+        .iter()
+        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+    {
+        return CoreSearchResult {
+            items: settings_items(),
+            section: "Settings".into(),
+        };
+    }
+
+    // Built-in commands.
+    if let Some(result) = builtin_command(trimmed) {
+        return result;
+    }
+
+    // Web searches.
+    for search in &config.web_searches {
+        if !search.enabled {
+            continue;
+        }
+        if let Some(rest) = split_keyword(trimmed, &search.keyword) {
+            if rest.is_empty() {
+                return CoreSearchResult {
+                    items: vec![LauncherItem::new(
+                        format!("web:{}:autocomplete", search.keyword),
+                        format!("Search {}", search.name),
+                        format!("Type a query after “{} ”", search.keyword),
+                        ItemKind::WebSearch,
+                        Action::Autocomplete(format!("{} ", search.keyword)),
+                    )
+                    .with_badge(search.name.clone())],
+                    section: "Web Search".into(),
+                };
+            }
+            return CoreSearchResult {
+                items: vec![web_item(search, rest)],
+                section: "Web Search".into(),
+            };
+        }
+    }
+
+    normal_results(trimmed, config, apps, files, usage)
+}
+
+fn info_item(id: &str, title: impl Into<String>, subtitle: impl Into<String>) -> LauncherItem {
+    let mut item = LauncherItem::new(id, title, subtitle, ItemKind::Info, Action::None);
+    item.valid = false;
+    item
+}
+
+fn settings_items() -> Vec<LauncherItem> {
+    SettingsTab::ALL
+        .iter()
+        .map(|tab| {
+            let mut item = LauncherItem::new(
+                format!("settings:{:?}", tab),
+                format!("Settings · {}", tab.label()),
+                "Open Kestrel settings",
+                ItemKind::Setting,
+                Action::Settings(Some(*tab)),
+            )
+            .with_badge("SETTINGS");
+            item.copy_text = None;
+            item
+        })
+        .collect()
+}
+
+fn system_command_item(command: SystemCommand) -> LauncherItem {
+    let mut item = LauncherItem::new(
+        format!("system:{:?}", command),
+        command.title(),
+        command.subtitle(),
+        ItemKind::Command,
+        Action::System(command),
+    )
+    .with_badge("SYSTEM");
+    item.score = 100.0;
+    item
+}
+
+fn builtin_command(query: &str) -> Option<CoreSearchResult> {
+    let lower = query.trim().to_lowercase();
+    let (item, section) = match lower.as_str() {
+        "lock" => (system_command_item(SystemCommand::LockScreen), "Commands"),
+        "sleep" => (system_command_item(SystemCommand::Sleep), "Commands"),
+        "emptytrash" | "empty trash" => {
+            (system_command_item(SystemCommand::EmptyTrash), "Commands")
+        }
+        "reload" => (
+            LauncherItem::new(
+                "command:reload",
+                "Reload workflows and applications",
+                "Re-read workflows, the application index, and configuration",
+                ItemKind::Command,
+                Action::ReloadWorkflows,
+            )
+            .with_badge("COMMAND"),
+            "Commands",
+        ),
+        "reindex" => (
+            LauncherItem::new(
+                "command:reindex",
+                "Rebuild the file index",
+                "Rescan your configured file search roots",
+                ItemKind::Command,
+                Action::ReindexFiles,
+            )
+            .with_badge("COMMAND"),
+            "Commands",
+        ),
+        "quit" | "exit" => (
+            LauncherItem::new(
+                "command:quit",
+                "Quit Kestrel",
+                "Stop the launcher and its background helpers",
+                ItemKind::Command,
+                Action::Quit,
+            )
+            .with_badge("COMMAND"),
+            "Commands",
+        ),
+        _ => return None,
+    };
+    Some(CoreSearchResult {
+        items: vec![item],
+        section: section.into(),
+    })
+}
+
+fn web_item(search: &crate::config::WebSearch, query: &str) -> LauncherItem {
+    let url = search.url.replace("{query}", &percent_encode(query));
+    let mut item = LauncherItem::new(
+        format!("web:{}:{}", search.keyword, query),
+        format!("Search {} for “{}”", search.name, truncate_title(query, 52)),
+        format!("{} · {}", search.keyword, search.name),
+        ItemKind::WebSearch,
+        Action::OpenUrl(url.clone()),
+    )
+    .with_badge(search.name.clone());
+    item.copy_text = Some(query.to_string());
+    item
+}
+
+fn web_fallback_items(query: &str, config: &Config) -> Vec<LauncherItem> {
+    if !config.show_web_fallbacks {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for keyword in &config.fallback_searches {
+        if let Some(search) = config.search_by_keyword(keyword) {
+            let mut item = web_item(search, query);
+            item.id = format!("fallback:{}", search.keyword);
+            item.score = -1.0;
+            items.push(item);
+        }
+    }
+    items
+}
+
+fn empty_query_results(config: &Config, apps: &[AppEntry], usage: &UsageStore) -> CoreSearchResult {
+    let mut ranked: Vec<&AppEntry> = apps.iter().collect();
+    if config.usage_ranking {
+        ranked.sort_by(|a, b| {
+            usage
+                .usage_order(&b.id)
+                .cmp(&usage.usage_order(&a.id))
+                .then_with(|| a.name_lower.cmp(&b.name_lower))
+        });
+    } else {
+        ranked.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
+    }
+    ranked.truncate(10);
+    let mut items: Vec<LauncherItem> = ranked
+        .into_iter()
+        .map(|app| app_item(app, config, usage, 1.0))
+        .collect();
+    if items.is_empty() {
+        items.push(info_item(
+            "empty:apps",
+            "No applications indexed yet",
+            "Use Settings › General to refresh, or check that desktop entries are installed",
+        ));
+    }
+    items.push(
+        LauncherItem::new(
+            "settings:quick",
+            "Kestrel Settings",
+            "Hotkey, appearance, files, clipboard and plugins",
+            ItemKind::Setting,
+            Action::Settings(None),
+        )
+        .with_badge("SETTINGS"),
+    );
+    CoreSearchResult {
+        items,
+        section: if config.usage_ranking && usage.entries.is_empty() {
+            "Quick Launch".into()
+        } else {
+            "Applications".into()
+        },
+    }
+}
+
+fn app_item(app: &AppEntry, config: &Config, usage: &UsageStore, base_score: f32) -> LauncherItem {
+    let mut item = LauncherItem::new(
+        app.id.clone(),
+        app.name.clone(),
+        display_path(&app.path),
+        ItemKind::Application,
+        app.action(),
+    )
+    .with_badge("APP")
+    .with_path(app.path.clone())
+    .with_copy_text(app.path.display().to_string());
+    item.score = base_score
+        + if config.usage_ranking {
+            usage.boost(&app.id)
+        } else {
+            0.0
+        };
+    if let Some(icon) = app.icon() {
+        item.icon_path = Some(icon.to_path_buf());
+    }
+    item
+}
+
+fn normal_results(
+    query: &str,
+    config: &Config,
+    apps: &[AppEntry],
+    files: &FileIndex,
+    usage: &UsageStore,
+) -> CoreSearchResult {
+    let query_lower = query.to_lowercase();
+    let mut items: Vec<LauncherItem> = Vec::new();
+
+    // Calculator result takes the top spot.
+    if let Some(calc) = crate::calculator::evaluate_query(query) {
+        let copy_value = calc.answer.replace(',', "");
+        let mut item = LauncherItem::new(
+            format!("calc:{}", calc.expression),
+            format!("= {}", calc.answer),
+            format!("Calculator · {}", calc.expression),
+            ItemKind::Calculation,
+            Action::CopyText(copy_value.clone()),
+        )
+        .with_badge("CALC")
+        .with_copy_text(copy_value);
+        item.score = 10_000.0;
+        items.push(item);
+    }
+
+    // Applications.
+    let file_index_ready = files.ready;
+    let mut app_hits: Vec<(f32, &AppEntry)> = Vec::new();
+    for app in apps {
+        let name_score = fuzzy::score_terms(&query_lower, &app.name_lower);
+        let all_score = fuzzy::score_terms(&query_lower, &app.search_lower);
+        let score = match (name_score, all_score) {
+            (Some(name), Some(all)) => name.max(all * 0.85),
+            (Some(name), None) => name,
+            (None, Some(all)) => all * 0.85,
+            (None, None) => continue,
+        };
+        app_hits.push((score, app));
+    }
+    app_hits.sort_by(|(score_a, app_a), (score_b, app_b)| {
+        score_b
+            .partial_cmp(score_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
+    });
+    for (score, app) in app_hits.into_iter().take(30) {
+        let boost = if config.usage_ranking {
+            usage.boost(&app.id)
+        } else {
+            0.0
+        };
+        let mut item = app_item(app, config, usage, score + boost);
+        item.score = score + boost;
+        items.push(item);
+    }
+
+    // Files.
+    let file_limit = if file_index_ready { 14 } else { 0 };
+    if file_limit > 0 {
+        for (score, entry) in files.search(&query_lower, file_limit) {
+            let id = format!("file:{}", entry.path.display());
+            let title = entry
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&entry.path.to_string_lossy())
+                .to_string();
+            let kind = if entry.is_dir {
+                ItemKind::Folder
+            } else {
+                ItemKind::File
+            };
+            let mut item = LauncherItem::new(
+                id,
+                title,
+                display_path(&entry.path),
+                kind,
+                Action::OpenPath(entry.path.clone()),
+            )
+            .with_path(entry.path.clone())
+            .with_copy_text(entry.path.display().to_string());
+            item.score = score * 0.92 - 0.4;
+            if config.usage_ranking {
+                item.score += usage.boost(&item.id);
+            }
+            items.push(item);
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    items.truncate(config.max_results);
+
+    if items.is_empty() {
+        let fallbacks = web_fallback_items(query, config);
+        if !fallbacks.is_empty() {
+            return CoreSearchResult {
+                items: fallbacks,
+                section: "Web Searches".into(),
+            };
+        }
+    }
+    CoreSearchResult {
+        items,
+        section: if file_index_ready {
+            "Applications & Files".into()
+        } else {
+            "Applications".into()
+        },
+    }
+}
+
+fn file_results(
+    query: &str,
+    reveal: bool,
+    config: &Config,
+    files: &FileIndex,
+    section: &str,
+) -> CoreSearchResult {
+    let query = query.trim();
+    if query.is_empty() {
+        return CoreSearchResult {
+            items: vec![info_item(
+                "files:empty",
+                if reveal {
+                    "Find a file or folder"
+                } else {
+                    "Open a file or folder"
+                },
+                "Type a name after the keyword",
+            )],
+            section: section.into(),
+        };
+    }
+    if !config.file_index_enabled {
+        let mut item = info_item(
+            "files:disabled",
+            "File indexing is disabled",
+            "Enable it in Settings › Files to search files by name",
+        );
+        item.action = Action::Settings(Some(SettingsTab::Files));
+        item.valid = true;
+        return CoreSearchResult {
+            items: vec![item],
+            section: section.into(),
+        };
+    }
+    if !files.ready {
+        return CoreSearchResult {
+            items: vec![info_item(
+                "files:indexing",
+                "Still indexing files…",
+                "Results will appear here as soon as the background scan finishes",
+            )],
+            section: section.into(),
+        };
+    }
+    let query_lower = query.to_lowercase();
+    let mut items = Vec::new();
+    for (score, entry) in files.search(&query_lower, config.max_results) {
+        let title = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let action = if reveal {
+            Action::Reveal(entry.path.clone())
+        } else {
+            Action::OpenPath(entry.path.clone())
+        };
+        let mut item = LauncherItem::new(
+            format!("file:{}", entry.path.display()),
+            title,
+            display_path(&entry.path),
+            if entry.is_dir {
+                ItemKind::Folder
+            } else {
+                ItemKind::File
+            },
+            action,
+        )
+        .with_path(entry.path.clone())
+        .with_copy_text(entry.path.display().to_string());
+        item.score = score;
+        items.push(item);
+    }
+    CoreSearchResult {
+        items,
+        section: section.into(),
+    }
+}
+
+fn clipboard_results(
+    query: &str,
+    config: &Config,
+    clipboard: &ClipboardHistory,
+) -> CoreSearchResult {
+    let query = query.trim();
+    let mut items = Vec::new();
+    let query_lower = query.to_lowercase();
+    for (index, clip) in clipboard.items.iter().enumerate() {
+        let score = if query_lower.is_empty() {
+            Some(0.0)
+        } else {
+            fuzzy::score_terms(&query_lower, &clip.text.to_lowercase())
+        };
+        let Some(score) = score else {
+            continue;
+        };
+        let first_line = clip
+            .text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        let mut item = LauncherItem::new(
+            format!("clip:{index}"),
+            truncate_chars(first_line.trim(), 76),
+            format!(
+                "Clipboard · {} · {} chars",
+                human_age(clip.copied_at),
+                clip.text.chars().count()
+            ),
+            ItemKind::Clipboard,
+            Action::CopyText(clip.text.clone()),
+        )
+        .with_badge("CLIP")
+        .with_copy_text(clip.text.clone());
+        item.score = score;
+        items.push(item);
+    }
+    if !query_lower.is_empty() {
+        items.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    items.truncate(config.max_results);
+    if items.is_empty() {
+        if !config.clipboard_enabled {
+            let mut item = info_item(
+                "clipboard:disabled",
+                "Clipboard history is off",
+                "Enable it in Settings › Clipboard to start recording copies",
+            );
+            item.action = Action::Settings(Some(SettingsTab::Clipboard));
+            items.push(item);
+        } else {
+            items.push(info_item(
+                "clipboard:empty",
+                if query.is_empty() {
+                    "No clipboard history yet"
+                } else {
+                    "No matching clips"
+                },
+                "Copy some text, then search again",
+            ));
+        }
+    }
+    CoreSearchResult {
+        items,
+        section: "Clipboard History".into(),
+    }
+}
+
+fn snippet_results(query: &str, snippets: &[Snippet]) -> CoreSearchResult {
+    let query = query.trim();
+    let query_lower = query.to_lowercase();
+    let mut items = Vec::new();
+    for snippet in snippets {
+        let haystack =
+            format!("{} {} {}", snippet.name, snippet.keyword, snippet.content).to_lowercase();
+        let score = if query_lower.is_empty() {
+            Some(0.0)
+        } else {
+            fuzzy::score_terms(&query_lower, &haystack)
+        };
+        let Some(score) = score else {
+            continue;
+        };
+        let subtitle = if snippet.keyword.trim().is_empty() {
+            format!(
+                "Snippet · {}",
+                truncate_chars(&snippet.content.replace('\n', " "), 72)
+            )
+        } else {
+            format!(
+                "Snippet · {} · {}",
+                snippet.keyword,
+                truncate_chars(&snippet.content.replace('\n', " "), 64)
+            )
+        };
+        let mut item = LauncherItem::new(
+            format!("snippet:{}", snippet.name),
+            snippet.name.clone(),
+            subtitle,
+            ItemKind::Snippet,
+            Action::CopyText(snippet.content.clone()),
+        )
+        .with_badge("SNIP")
+        .with_copy_text(snippet.content.clone());
+        item.score = score;
+        items.push(item);
+    }
+    items.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if items.is_empty() {
+        items.push(info_item(
+            "snippets:empty",
+            if snippets.is_empty() {
+                "No snippets configured"
+            } else {
+                "No matching snippets"
+            },
+            "Add snippets in Settings › Clipboard, then search again",
+        ));
+    }
+    CoreSearchResult {
+        items,
+        section: "Snippets".into(),
+    }
+}
+
+/// Filter Script Filter items locally (Alfred's "Alfred filters results" mode).
+/// Returns matches in ranked order along with their score.
+pub fn filter_workflow_items<'a>(
+    items: &'a [WorkflowResultItem],
+    query: &str,
+) -> Vec<(f32, &'a WorkflowResultItem)> {
+    let query_lower = query.trim().to_lowercase();
+    if query_lower.is_empty() {
+        return items.iter().map(|item| (0.0, item)).collect();
+    }
+    let mut matches = Vec::new();
+    for item in items {
+        let match_text = item
+            .r#match
+            .clone()
+            .unwrap_or_else(|| item.title_text())
+            .to_lowercase();
+        let subtitle = item.subtitle.clone().unwrap_or_default().to_lowercase();
+        let score = match fuzzy::score_terms(&query_lower, &match_text) {
+            Some(score) => Some(score),
+            None => fuzzy::score_terms(&query_lower, &subtitle).map(|score| score * 0.5),
+        };
+        if let Some(score) = score {
+            matches.push((score, item));
+        }
+    }
+    matches.sort_by(|(a, _), (b, _)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    matches
+}
+
+/// Convert one Script Filter JSON item into a render-ready launcher item.
+pub fn workflow_result_item(
+    workflow: &Workflow,
+    filter_id: &str,
+    item: &WorkflowResultItem,
+    session_variables: &BTreeMap<String, String>,
+    score: f32,
+) -> LauncherItem {
+    let args = item.args();
+    let next = workflow.next_objects(filter_id).first().cloned();
+    let mut variables: BTreeMap<String, String> = session_variables.clone();
+    variables.extend(item.variables.clone());
+    let mut copy_text = if args.is_empty() {
+        None
+    } else {
+        Some(args.join("\n"))
+    };
+    if copy_text.is_none() {
+        copy_text = item.subtitle.clone().filter(|text| !text.trim().is_empty());
+    }
+    let selection = WorkflowSelection {
+        workflow_id: workflow.id.clone(),
+        node_id: filter_id.to_string(),
+        next,
+        args: args.clone(),
+        variables,
+        valid: item.valid,
+        autocomplete: item.autocomplete.clone(),
+    };
+    let mut launcher_item = LauncherItem::new(
+        format!(
+            "workflow:{}:{}:{}",
+            workflow.id,
+            filter_id,
+            item.uid.clone().unwrap_or_else(|| item.title_text())
+        ),
+        item.title_text(),
+        item.subtitle.clone().unwrap_or_default(),
+        ItemKind::Workflow,
+        Action::WorkflowResult(selection),
+    )
+    .with_badge(workflow.name.clone());
+    launcher_item.score = score;
+    launcher_item.copy_text = copy_text;
+    launcher_item.valid = item.valid;
+    launcher_item.icon_path = workflow_icon_path(workflow, item.icon.as_ref());
+    launcher_item
+}
+
+fn workflow_icon_path(
+    workflow: &Workflow,
+    icon: Option<&crate::model::WorkflowIcon>,
+) -> Option<PathBuf> {
+    let icon = icon?;
+    if icon
+        .icon_type
+        .as_deref()
+        .is_some_and(|kind| kind != "fileicon")
+    {
+        return None;
+    }
+    if icon.icon_type.as_deref() == Some("fileicon") {
+        // Rendering a file icon needs a platform thumbnailer; fall back to the
+        // generated plugin tile rather than showing an unrelated image.
+        return None;
+    }
+    let path = icon.path.as_deref()?;
+    let resolved = crate::util::expand_tilde(path);
+    let resolved = if resolved.is_absolute() {
+        resolved
+    } else {
+        workflow.dir.join(resolved)
+    };
+    let extension = resolved
+        .extension()
+        .and_then(|ext| ext.to_str())?
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
+        return None;
+    }
+    resolved.is_file().then_some(resolved)
+}
+
+/// Build the placeholder shown while a script filter is still running.
+pub fn workflow_placeholder(
+    workflow: &Workflow,
+    filter_id: &str,
+    query: &str,
+    pending: bool,
+) -> LauncherItem {
+    let (title, subtitle) = match workflow.object(filter_id) {
+        Some(crate::workflows::model::Object::ScriptFilter(filter)) => (
+            filter
+                .placeholder_title
+                .clone()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| format!("{} · {}", workflow.name, query)),
+            if pending {
+                filter
+                    .placeholder_subtitle
+                    .clone()
+                    .unwrap_or_else(|| "Searching…".to_string())
+            } else {
+                filter
+                    .placeholder_subtitle
+                    .clone()
+                    .unwrap_or_else(|| "Type to search this workflow".to_string())
+            },
+        ),
+        _ => (workflow.name.clone(), "Workflow".into()),
+    };
+    let mut item = LauncherItem::new(
+        format!("workflow:{}:{}:placeholder", workflow.id, filter_id),
+        title,
+        subtitle,
+        ItemKind::Workflow,
+        Action::None,
+    )
+    .with_badge(workflow.name.clone());
+    item.valid = false;
+    item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileindex::FileEntry;
+    use crate::platform::apps::{parse_desktop_entry, AppEntry};
+    use crate::workflows::model::{CopyText, Object};
+
+    fn app(name: &str) -> AppEntry {
+        AppEntry {
+            id: format!("app:{name}"),
+            name: name.into(),
+            name_lower: name.to_lowercase(),
+            search_lower: format!("{} {}", name.to_lowercase(), name.to_lowercase()),
+            path: PathBuf::from(format!("/Applications/{name}.app")),
+            launch: None,
+            keywords: String::new(),
+            icon_path: None,
+        }
+    }
+
+    fn file_index() -> FileIndex {
+        FileIndex {
+            entries: vec![FileEntry {
+                path: PathBuf::from("/home/user/Documents/budget.xlsx"),
+                name_lower: "budget.xlsx".into(),
+                rel_lower: "documents/budget.xlsx".into(),
+                is_dir: false,
+                size: 10,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        }
+    }
+
+    #[test]
+    fn normal_search_ranks_and_includes_calc() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let apps = vec![app("Google Chrome"), app("Terminal")];
+        let files = file_index();
+        let result = core_search(
+            "chrome",
+            &config,
+            &apps,
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "Google Chrome");
+        assert_eq!(result.items[0].kind, ItemKind::Application);
+        let result = core_search(
+            "2+2",
+            &config,
+            &apps,
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "= 4");
+        assert_eq!(result.items[0].kind, ItemKind::Calculation);
+    }
+
+    #[test]
+    fn web_keywords_and_fallbacks() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let result = core_search(
+            "g rust launcher",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.section, "Web Search");
+        assert!(result.items[0]
+            .action_url_for_test()
+            .contains("rust%20launcher"));
+        let result = core_search(
+            "unlikelyqueryxyz",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.section, "Web Searches");
+        assert!(result.items.len() >= 2);
+    }
+
+    #[test]
+    fn open_and_find_use_file_index() {
+        let config = Config::default();
+        let result = core_search(
+            "open budget",
+            &config,
+            &[],
+            &file_index(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items.len(), 1);
+        assert!(matches!(result.items[0].action, Action::OpenPath(_)));
+        let result = core_search(
+            "find budget",
+            &config,
+            &[],
+            &file_index(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert!(matches!(result.items[0].action, Action::Reveal(_)));
+    }
+
+    #[test]
+    fn snippets_search_and_copy() {
+        let config = Config::default();
+        let snippets = vec![Snippet {
+            name: "Signature".into(),
+            keyword: "sig".into(),
+            content: "Best regards".into(),
+        }];
+        let result = core_search(
+            "snip sig",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &snippets,
+        );
+        assert_eq!(result.items[0].title, "Signature");
+        assert!(matches!(result.items[0].action, Action::CopyText(_)));
+    }
+
+    #[test]
+    fn workflow_items_convert_to_launcher_items() {
+        let mut workflow = Workflow::new("demo", "Demo Plugin");
+        workflow.objects.insert(
+            "copy".into(),
+            Object::Copy(CopyText {
+                text: "{query}".into(),
+            }),
+        );
+        workflow
+            .connections
+            .insert("filter".into(), vec!["copy".into()]);
+        let json =
+            r#"{"title":"Result","subtitle":"Sub","arg":"the value","icon":{"path":"icon.png"}}"#;
+        let item: WorkflowResultItem = serde_json::from_str(json).unwrap();
+        let launcher = workflow_result_item(&workflow, "filter", &item, &BTreeMap::new(), 3.0);
+        assert_eq!(launcher.title, "Result");
+        assert_eq!(launcher.badge.as_deref(), Some("Demo Plugin"));
+        match launcher.action {
+            Action::WorkflowResult(selection) => {
+                assert_eq!(selection.args, vec!["the value"]);
+                assert_eq!(selection.next.as_deref(), Some("copy"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    // A tiny test-only helper for inspecting web actions.
+    trait ActionUrlForTest {
+        fn action_url_for_test(&self) -> String;
+    }
+    impl ActionUrlForTest for LauncherItem {
+        fn action_url_for_test(&self) -> String {
+            match &self.action {
+                Action::OpenUrl(url) => url.clone(),
+                _ => String::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_entry_helper_is_available() {
+        let entry = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo %U\n",
+            std::path::Path::new("/tmp/demo.desktop"),
+        );
+        assert!(entry.is_some());
+    }
+}

@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "id": "dev.kestrel.hello",
+  "name": "Hello",
+  "version": "1.0.0",
+  "description": "A tiny Script Filter plugin. Type `hello`, filter the list, then press Enter to copy a friendly greeting.",
+  "author": "Kestrel examples",
+  "bundle_id": "dev.kestrel.hello",
+  "variables": {
+    "example": "hello"
+  },
+  "triggers": [
+    {
+      "keyword": "hello",
+      "title": "Say hello",
+      "subtitle": "Greet someone with style",
+      "target": "filter",
+      "with_space": true
+    }
+  ],
+  "objects": {
+    "filter": {
+      "type": "script_filter",
+      "command": {
+        "program": "python3",
+        "args": ["filter.py"]
+      },
+      "input": "argv",
+      "argument": "optional",
+      "filter_results": true,
+      "queue_delay_ms": 0,
+      "timeout_ms": 5000,
+      "placeholder_title": "Hello",
+      "placeholder_subtitle": "Type a name to filter greetings"
+    },
+    "copy": {
+      "type": "copy",
+      "text": "{query}"
+    }
+  },
+  "connections": {
+    "filter": ["copy"]
+  }
+}

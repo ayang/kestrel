@@ -1,0 +1,760 @@
+use std::sync::Arc;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::sync::Mutex;
+
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::GlobalHotKeyManager;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+#[cfg(all(unix, not(target_os = "macos")))]
+use futures_util::StreamExt;
+#[cfg(all(unix, not(target_os = "macos")))]
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+/// Parse a human-friendly accelerator such as `Ctrl+Space`, `Alt+Space` or
+/// `Super+K`. The returned hotkey can be registered with `global-hotkey`.
+pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
+    let mut normalized: Vec<String> = Vec::new();
+    let tokens: Vec<&str> = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err("Hotkey is empty".into());
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        let is_last = index + 1 == tokens.len();
+        let mapped = match lower.as_str() {
+            "ctrl" | "control" => "control".to_string(),
+            "alt" | "option" | "opt" => "alt".to_string(),
+            "shift" => "shift".to_string(),
+            "super" | "cmd" | "command" | "meta" | "win" | "windows" => "super".to_string(),
+            "cmdorctrl" | "commandorcontrol" | "cmdorcontrol" | "commandorctrl" => {
+                if cfg!(target_os = "macos") {
+                    "super".to_string()
+                } else {
+                    "control".to_string()
+                }
+            }
+            _ if is_last => map_key(token)?,
+            _ => return Err(format!("Unknown modifier `{token}`")),
+        };
+        normalized.push(mapped);
+    }
+    normalized
+        .join("+")
+        .parse::<HotKey>()
+        .map_err(|error| format!("Invalid hotkey: {error}"))
+}
+
+fn map_key(token: &str) -> Result<String, String> {
+    let upper = token.to_ascii_uppercase();
+    let mapped = match upper.as_str() {
+        "SPACE" | "SPACEBAR" => "Space".to_string(),
+        "ENTER" | "RETURN" => "Enter".to_string(),
+        "ESC" | "ESCAPE" => "Escape".to_string(),
+        "TAB" => "Tab".to_string(),
+        "BACKSPACE" => "Backspace".to_string(),
+        "UP" | "ARROWUP" => "ArrowUp".to_string(),
+        "DOWN" | "ARROWDOWN" => "ArrowDown".to_string(),
+        "LEFT" | "ARROWLEFT" => "ArrowLeft".to_string(),
+        "RIGHT" | "ARROWRIGHT" => "ArrowRight".to_string(),
+        "BACKTICK" | "BACKQUOTE" | "GRAVE" => "Backquote".to_string(),
+        "," | "COMMA" => "Comma".to_string(),
+        "." | "PERIOD" => "Period".to_string(),
+        "/" | "SLASH" => "Slash".to_string(),
+        ";" | "SEMICOLON" => "Semicolon".to_string(),
+        "'" | "QUOTE" => "Quote".to_string(),
+        "[" | "BRACKETLEFT" => "BracketLeft".to_string(),
+        "]" | "BRACKETRIGHT" => "BracketRight".to_string(),
+        "\\" | "BACKSLASH" => "Backslash".to_string(),
+        "-" | "MINUS" => "Minus".to_string(),
+        "=" | "EQUAL" => "Equal".to_string(),
+        _ => token.to_string(),
+    };
+    Ok(mapped)
+}
+
+/// Standard display spelling for an accelerator.
+pub fn display_hotkey(spec: &str) -> String {
+    let mut parts = Vec::new();
+    for token in spec.split('+').map(str::trim).filter(|t| !t.is_empty()) {
+        let lower = token.to_ascii_lowercase();
+        parts.push(match lower.as_str() {
+            "control" => "Ctrl".to_string(),
+            "alt" | "option" => {
+                if cfg!(target_os = "macos") {
+                    "Option".into()
+                } else {
+                    "Alt".into()
+                }
+            }
+            "shift" => "Shift".to_string(),
+            "super" | "meta" | "command" | "cmd" => {
+                if cfg!(target_os = "macos") {
+                    "Cmd".into()
+                } else {
+                    "Super".into()
+                }
+            }
+            _ => {
+                let mut chars = token.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        });
+    }
+    parts.join("+")
+}
+
+/// Progress/result notifications for backends that register asynchronously
+/// (currently the Wayland GlobalShortcuts portal).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HotkeyStatus {
+    /// The desktop accepted the shortcut. `trigger` is the user-facing
+    /// description returned by the portal (it may be localized).
+    Bound { requested: String, trigger: String },
+    /// Registration failed or the user cancelled the portal dialog.
+    Failed { requested: String, message: String },
+}
+
+fn portal_key_name(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "space" | "spacebar" => "space",
+        "enter" | "return" => "Return",
+        "esc" | "escape" => "Escape",
+        "tab" => "Tab",
+        "backspace" => "BackSpace",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "backtick" | "backquote" | "grave" => "grave",
+        "," | "comma" => "comma",
+        "." | "period" => "period",
+        "/" | "slash" => "slash",
+        ";" | "semicolon" => "semicolon",
+        "'" | "quote" => "apostrophe",
+        "[" | "bracketleft" => "bracketleft",
+        "]" | "bracketright" => "bracketright",
+        "\\" | "backslash" => "backslash",
+        "-" | "minus" => "minus",
+        "=" | "equal" => "equal",
+        "home" => "Home",
+        "end" => "End",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "pageup" => "Page_Up",
+        "pagedown" => "Page_Down",
+        "printscreen" | "print" => "Print",
+        "pause" => "Pause",
+        "capslock" => "Caps_Lock",
+        "numlock" => "Num_Lock",
+        "scrolllock" => "Scroll_Lock",
+        _ => {
+            if token.chars().count() == 1
+                && token
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+            {
+                return Some(token.to_ascii_lowercase());
+            }
+            if token
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            {
+                return Some(token.to_string());
+            }
+            return None;
+        }
+    };
+    Some(mapped.to_string())
+}
+
+/// Convert Kestrel's human-friendly accelerator into the XDG shortcuts
+/// specification syntax used by the GlobalShortcuts portal's
+/// `preferred_trigger` field (for example `Alt+Space` -> `ALT+space`).
+pub fn portal_trigger(spec: &str) -> Option<String> {
+    let tokens: Vec<&str> = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(tokens.len());
+    for (index, token) in tokens.iter().enumerate() {
+        let is_last = index + 1 == tokens.len();
+        if is_last {
+            parts.push(portal_key_name(token)?);
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let modifier = match lower.as_str() {
+            "ctrl" | "control" | "cmdorctrl" | "commandorcontrol" | "cmdorcontrol"
+            | "commandorctrl" => "CTRL",
+            "alt" | "option" | "opt" => "ALT",
+            "shift" => "SHIFT",
+            "super" | "cmd" | "command" | "meta" | "win" | "windows" => "LOGO",
+            _ => return None,
+        };
+        parts.push(modifier.to_string());
+    }
+    Some(parts.join("+"))
+}
+
+/// Owns the OS global hotkey registration. Registration failures are returned
+/// to the caller and never crash the application.
+pub struct HotkeyService {
+    manager: Option<GlobalHotKeyManager>,
+    current: Option<HotKey>,
+    current_spec: Option<String>,
+    pub error: Option<String>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    portal: bool,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    portal_tx: Option<UnboundedSender<String>>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    portal_status: Arc<Mutex<Option<HotkeyStatus>>>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    activation_waker: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    repaint_waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl HotkeyService {
+    pub fn new() -> Self {
+        Self::with_wakers(Arc::new(|_token| {}), Arc::new(|| {}))
+    }
+
+    /// Construct the service with callbacks used by asynchronous backends.
+    /// `activate` is called when the registered shortcut fires; `repaint`
+    /// asks the UI to poll status changes without opening the launcher.
+    pub fn with_wakers(
+        activate: Arc<dyn Fn(Option<String>) + Send + Sync>,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if wayland_session_active() {
+                return Self {
+                    manager: None,
+                    current: None,
+                    current_spec: None,
+                    error: None,
+                    portal: true,
+                    portal_tx: None,
+                    portal_status: Arc::new(Mutex::new(None)),
+                    activation_waker: activate,
+                    repaint_waker: repaint,
+                };
+            }
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let _ = (&activate, &repaint);
+        let (manager, error) = match GlobalHotKeyManager::new() {
+            Ok(manager) => (Some(manager), None),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "Global hotkeys are unavailable on this desktop session ({error}). \
+                     Bind a system shortcut to `kestrel --show` instead."
+                )),
+            ),
+        };
+        Self {
+            manager,
+            current: None,
+            current_spec: None,
+            error,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            portal: false,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            portal_tx: None,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            portal_status: Arc::new(Mutex::new(None)),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            activation_waker: activate,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            repaint_waker: repaint,
+        }
+    }
+
+    /// True when the shortcut is managed by the Wayland GlobalShortcuts portal
+    /// instead of an OS-level X11/Win32/macOS hotkey registration.
+    pub fn is_portal(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            self.portal
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            false
+        }
+    }
+
+    /// Take the latest asynchronous registration result, if any.
+    pub fn take_status(&self) -> Option<HotkeyStatus> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            self.portal_status
+                .lock()
+                .ok()
+                .and_then(|mut status| status.take())
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            None
+        }
+    }
+
+    pub fn register(&mut self, spec: &str) -> Result<(), String> {
+        let hotkey = parse_hotkey(spec)?;
+        let spec = spec.trim();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if self.portal {
+            if portal_trigger(spec).is_none() {
+                let message = format!(
+                    "The shortcut `{spec}` cannot be expressed for the Wayland GlobalShortcuts portal. \
+                     Try a combination such as Ctrl+Space or Alt+Space."
+                );
+                self.error = Some(message.clone());
+                return Err(message);
+            }
+            self.error = None;
+            if let Some(tx) = &self.portal_tx {
+                if tx.send(spec.to_string()).is_ok() {
+                    self.current_spec = Some(spec.to_string());
+                    return Ok(());
+                }
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(spec.to_string())
+                .map_err(|_| "Could not queue the Wayland shortcut request".to_string())?;
+            spawn_portal_worker(
+                rx,
+                self.portal_status.clone(),
+                self.activation_waker.clone(),
+                self.repaint_waker.clone(),
+            )?;
+            self.portal_tx = Some(tx);
+            self.current_spec = Some(spec.to_string());
+            return Ok(());
+        }
+        if self.current == Some(hotkey) {
+            return Ok(());
+        }
+        let Some(manager) = self.manager.as_ref() else {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Global hotkeys are unavailable".into()));
+        };
+        if let Some(old) = self.current {
+            let _ = manager.unregister(old);
+        }
+        match manager.register(hotkey) {
+            Ok(()) => {
+                self.current = Some(hotkey);
+                self.current_spec = Some(spec.to_string());
+                self.error = None;
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("Could not register global hotkey `{spec}`: {error}");
+                self.error = Some(message.clone());
+                // Try to restore the previous registration so the launcher stays usable.
+                if let Some(old) = self.current {
+                    let _ = manager.register(old);
+                }
+                Err(message)
+            }
+        }
+    }
+
+    pub fn current_spec(&self) -> Option<String> {
+        self.current_spec
+            .clone()
+            .or_else(|| self.current.map(|hotkey| hotkey.into_string()))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const PORTAL_SHORTCUT_ID: &str = "kestrel-show";
+
+#[cfg(all(unix, not(target_os = "macos")))]
+/// Whether the current session should route global shortcuts through the
+/// Wayland GlobalShortcuts portal.
+pub fn wayland_session_active() -> bool {
+    let has_wayland_display = std::env::var_os("WAYLAND_DISPLAY")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    let session_is_wayland = std::env::var("XDG_SESSION_TYPE")
+        .map(|value| value.eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false);
+    has_wayland_display || session_is_wayland
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn publish_portal_status(
+    status: &Arc<Mutex<Option<HotkeyStatus>>>,
+    value: HotkeyStatus,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) {
+    if let Ok(mut guard) = status.lock() {
+        *guard = Some(value);
+    }
+    repaint();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_portal_worker(
+    receiver: UnboundedReceiver<String>,
+    status: Arc<Mutex<Option<HotkeyStatus>>>,
+    activate: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("kestrel-wayland-hotkey".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    publish_portal_status(
+                        &status,
+                        HotkeyStatus::Failed {
+                            requested: String::new(),
+                            message: format!(
+                                "Could not start the Wayland shortcut runtime: {error}"
+                            ),
+                        },
+                        &repaint,
+                    );
+                    return;
+                }
+            };
+            runtime.block_on(portal_task(receiver, status, activate, repaint));
+        })
+        .map(|_| ())
+        .map_err(|error| format!("Could not start the Wayland shortcut worker: {error}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn bind_portal_shortcut<'a>(
+    shortcuts: &GlobalShortcuts<'a>,
+    spec: &str,
+) -> Result<(ashpd::desktop::Session<'a, GlobalShortcuts<'a>>, String), String> {
+    let trigger = portal_trigger(spec).ok_or_else(|| {
+        format!("The shortcut `{spec}` cannot be expressed for the Wayland GlobalShortcuts portal.")
+    })?;
+    let session = shortcuts
+        .create_session()
+        .await
+        .map_err(|error| format!("Could not create a Wayland shortcut session: {error}"))?;
+    let shortcut = NewShortcut::new(PORTAL_SHORTCUT_ID, "Show or hide Kestrel")
+        .preferred_trigger(Some(trigger.as_str()));
+    let request = match shortcuts.bind_shortcuts(&session, &[shortcut], None).await {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = session.close().await;
+            return Err(format!("Could not request a Wayland shortcut: {error}"));
+        }
+    };
+    let bound = match request.response() {
+        Ok(bound) => bound,
+        Err(error) => {
+            let _ = session.close().await;
+            return Err(format!(
+                "The Wayland shortcut request was not completed: {error}"
+            ));
+        }
+    };
+    if !bound
+        .shortcuts()
+        .iter()
+        .any(|shortcut| shortcut.id() == PORTAL_SHORTCUT_ID)
+    {
+        let _ = session.close().await;
+        return Err(
+            "The desktop did not bind a shortcut. Choose another key combination, or bind a \
+             system shortcut to `kestrel --show`."
+                .into(),
+        );
+    }
+    let trigger = bound
+        .shortcuts()
+        .iter()
+        .find(|shortcut| shortcut.id() == PORTAL_SHORTCUT_ID)
+        .map(|shortcut| shortcut.trigger_description().to_string())
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or_else(|| display_hotkey(spec));
+    Ok((session, trigger))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn host_registration_is_nonfatal(message: &str) -> bool {
+    message.contains("UnknownMethod")
+        || message.contains("UnknownInterface")
+        || message.contains("UnknownObject")
+        || message.contains("Connection already associated with an application ID")
+        || message.contains("Can't manually register")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn prepare_portal_desktop_entry() -> Result<(), String> {
+    crate::platform::portal_identity::ensure_portal_desktop_entry().map_err(|error| {
+        format!("Could not prepare Kestrel's desktop entry for the Wayland portal: {error}")
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn register_portal_host_app(shortcuts: &GlobalShortcuts<'_>) -> Result<(), String> {
+    if crate::platform::portal_identity::running_in_sandbox() {
+        return Ok(());
+    }
+    let options: std::collections::HashMap<String, ashpd::zvariant::OwnedValue> =
+        std::collections::HashMap::new();
+    let registry: ashpd::zbus::Proxy<'_> = ashpd::zbus::proxy::Builder::new(shortcuts.connection())
+        .interface("org.freedesktop.host.portal.Registry")
+        .map_err(|error| format!("Invalid Wayland portal registry interface: {error}"))?
+        .path("/org/freedesktop/portal/desktop")
+        .map_err(|error| format!("Invalid Wayland portal registry path: {error}"))?
+        .destination("org.freedesktop.portal.Desktop")
+        .map_err(|error| format!("Invalid Wayland portal destination: {error}"))?
+        .build()
+        .await
+        .map_err(|error| format!("Could not connect to the Wayland portal registry: {error}"))?;
+    match registry
+        .call_method("Register", &(crate::APP_ID, options))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if host_registration_is_nonfatal(&error.to_string()) => Ok(()),
+        Err(error) => Err(format!(
+            "Could not register Kestrel as `{}` with the Wayland portal ({error}). \
+             The desktop portal requires a valid {}.desktop entry in an XDG application \
+             directory.",
+            crate::APP_ID,
+            crate::APP_ID
+        )),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn portal_task(
+    mut commands: UnboundedReceiver<String>,
+    status: Arc<Mutex<Option<HotkeyStatus>>>,
+    activate: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(mut current_spec) = commands.recv().await else {
+        return;
+    };
+    if let Err(message) = prepare_portal_desktop_entry() {
+        publish_portal_status(
+            &status,
+            HotkeyStatus::Failed {
+                requested: current_spec,
+                message,
+            },
+            &repaint,
+        );
+        return;
+    }
+    let shortcuts = match GlobalShortcuts::new().await {
+        Ok(shortcuts) => shortcuts,
+        Err(error) => {
+            publish_portal_status(
+                &status,
+                HotkeyStatus::Failed {
+                    requested: current_spec,
+                    message: format!(
+                        "The Wayland GlobalShortcuts portal is unavailable ({error}). \
+                         Bind a system shortcut to `kestrel --show`, or use a desktop that \
+                         supports the portal."
+                    ),
+                },
+                &repaint,
+            );
+            return;
+        }
+    };
+    if let Err(message) = register_portal_host_app(&shortcuts).await {
+        publish_portal_status(
+            &status,
+            HotkeyStatus::Failed {
+                requested: current_spec,
+                message,
+            },
+            &repaint,
+        );
+        return;
+    }
+    let activated = match shortcuts.receive_activated().await {
+        Ok(stream) => stream,
+        Err(error) => {
+            publish_portal_status(
+                &status,
+                HotkeyStatus::Failed {
+                    requested: current_spec,
+                    message: format!("Could not listen for Wayland shortcut activations: {error}"),
+                },
+                &repaint,
+            );
+            return;
+        }
+    };
+    let mut active_session = None;
+    match bind_portal_shortcut(&shortcuts, &current_spec).await {
+        Ok((session, trigger)) => {
+            active_session = Some(session);
+            publish_portal_status(
+                &status,
+                HotkeyStatus::Bound {
+                    requested: current_spec.clone(),
+                    trigger,
+                },
+                &repaint,
+            );
+        }
+        Err(message) => {
+            publish_portal_status(
+                &status,
+                HotkeyStatus::Failed {
+                    requested: current_spec.clone(),
+                    message,
+                },
+                &repaint,
+            );
+        }
+    }
+    tokio::pin!(activated);
+    loop {
+        tokio::select! {
+            event = activated.next() => {
+                match event {
+                    Some(event) if event.shortcut_id() == PORTAL_SHORTCUT_ID => {
+                        let activation_token = event
+                            .options()
+                            .get("activation_token")
+                            .and_then(|value| value.downcast_ref::<&str>().ok())
+                            .map(str::to_owned);
+                        activate(activation_token);
+                    }
+                    Some(_) => {}
+                    None => {
+                        publish_portal_status(
+                            &status,
+                            HotkeyStatus::Failed {
+                                requested: current_spec,
+                                message: "The Wayland shortcut signal stream ended. Bind a system \
+                                          shortcut to `kestrel --show` if the launcher stops \
+                                          responding to the global shortcut."
+                                    .into(),
+                            },
+                            &repaint,
+                        );
+                        break;
+                    }
+                }
+            }
+            command = commands.recv() => {
+                let Some(spec) = command else { break; };
+                current_spec = spec;
+                match bind_portal_shortcut(&shortcuts, &current_spec).await {
+                    Ok((session, trigger)) => {
+                        if let Some(previous) = active_session.replace(session) {
+                            let _ = previous.close().await;
+                        }
+                        publish_portal_status(
+                            &status,
+                            HotkeyStatus::Bound {
+                                requested: current_spec.clone(),
+                                trigger,
+                            },
+                            &repaint,
+                        );
+                    }
+                    Err(message) => {
+                        publish_portal_status(
+                            &status,
+                            HotkeyStatus::Failed {
+                                requested: current_spec.clone(),
+                                message,
+                            },
+                            &repaint,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(session) = active_session {
+        let _ = session.close().await;
+    }
+}
+
+impl Default for HotkeyService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_accelerators() {
+        assert!(parse_hotkey("Ctrl+Space").is_ok());
+        assert!(parse_hotkey("Alt+Space").is_ok());
+        assert!(parse_hotkey("CmdOrCtrl+Shift+K").is_ok());
+        assert!(parse_hotkey("super+space").is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_accelerators() {
+        assert!(parse_hotkey("").is_err());
+        assert!(parse_hotkey("Ctrl+NotAKey").is_err());
+        assert!(parse_hotkey("Ctrl+Alt").is_err());
+    }
+
+    #[test]
+    fn display_is_readable() {
+        assert_eq!(display_hotkey("control+space"), "Ctrl+Space");
+        assert!(display_hotkey("alt+space").contains("Space"));
+    }
+
+    #[test]
+    fn portal_triggers_follow_xdg_shortcut_syntax() {
+        assert_eq!(portal_trigger("Alt+Space").as_deref(), Some("ALT+space"));
+        assert_eq!(
+            portal_trigger("Ctrl+Shift+K").as_deref(),
+            Some("CTRL+SHIFT+k")
+        );
+        assert_eq!(
+            portal_trigger("Super+Return").as_deref(),
+            Some("LOGO+Return")
+        );
+        assert_eq!(
+            portal_trigger("CmdOrCtrl+ArrowUp").as_deref(),
+            Some("CTRL+Up")
+        );
+        assert_eq!(
+            portal_trigger("Ctrl+PageUp").as_deref(),
+            Some("CTRL+Page_Up")
+        );
+        assert!(portal_trigger("").is_none());
+    }
+}

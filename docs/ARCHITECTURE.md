@@ -1,0 +1,131 @@
+# 架构与性能说明
+
+## 顶层结构
+
+```text
+main.rs
+  ├─ cli::run(args)           无 GUI 命令（search/import/workflow/doctor）
+  ├─ ipc::send(Show)          已有实例？通知后退出
+  └─ eframe::run_native       KestrelApp
+
+KestrelApp（主线程，egui 事件循环）
+  ├─ 输入/键盘处理            Enter、Tab、方向键、快捷键
+  ├─ Theme + fonts + icons     每帧生成主题令牌并绘制
+  ├─ search::core_search       应用/文件/计算器/网页/剪贴板/片段
+  ├─ workflows::engine         运行在后台线程的 Script Filter 和动作链
+  ├─ fileindex                 后台线程构建并缓存
+  ├─ clipboard monitor         后台线程，仅在启用时读取
+  ├─ global-hotkey 回调        设置原子标志并请求重绘
+  ├─ StatusNotifierItem 托盘    独立服务线程，点击/菜单发送切换/退出标志
+  └─ loopback IPC listener      Show / Quit / Reload
+```
+
+搜索、文件索引、工作流和平台适配都在库 crate 中，不依赖 egui；`app.rs` 只负责编排与绘制。因此可以单独测试引擎，也便于替换 GUI 层。
+
+## 线程与数据流
+
+### 文件索引
+
+1. 启动时 `start_file_index(ctx, use_cache=true)` 启动 `kestrel-file-index` 线程。
+2. 如果存在 `file-index.json` 缓存，先通过 channel 发送 `CacheLoaded`；UI 立即变得可搜索。
+3. 随后重新遍历配置的根目录，期间每 1024 个条目发送 `Progress`，完成后发送 `Finished` 并原子写入缓存。
+4. 手动重建时增加 `job id`；旧任务的事件按 id 丢弃。旧索引在重建期间被清空，UI 显示索引进度。
+5. 索引器 BFS 遍历、不跟随符号链接，跳过隐藏项（可配置）、`node_modules`、`target`、`.git`、`Library`、`AppData` 等目录；`.app`/`.framework` 不深入。条目数达到配置上限即标记 `truncated`。
+
+每行文件记录只保存路径、小写名称、相对路径小写、类型、大小、修改时间；匹配时无需重复小写化。
+
+### 搜索
+
+`core_search` 首先识别显式前缀/命令，再回退到普通结果：
+
+- `>`：shell 命令；
+- `open` / `find`：文件索引（`find` 在主操作中调用文件管理器定位）；
+- 剪贴板关键字、片段关键字、`settings`/`preferences`；
+- 内置系统命令、网页搜索关键字；
+- 普通查询：计算器结果（最高分）→ 应用 → 文件 → 回退网页搜索。
+
+普通结果使用模糊匹配分数并加使用频率/最近使用加成。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。没有结果且启用回退时，会生成网页搜索条目。
+
+### 工作流
+
+1. 每次查询变化，`WorkflowManager::match_trigger` 找出最长匹配关键字。
+2. 目标为 Script Filter 时：
+   - 检查 `argument` 规则；
+   - `filter_results=true`：脚本只运行一次，之后本地模糊过滤；
+   - `filter_results=false`：每次输入（按 `queue_delay_ms` 和 `queue_delay_ms` 上限）经由 worker 运行；使用递增的 `request_id` 丢弃过期结果；
+   - 至少每 70ms 请求一帧以推进 spinner，结果返回时立即重绘。
+3. 选中结果后，动作链也在 worker 线程执行；UI 线程收到 `ChainOutcome` 后只负责打开 URL/路径、写剪贴板和显示通知。
+4. 子进程的 stdout/stderr 由独立读取线程收集并限制长度：stdout 1 MiB、stderr 256 KiB。超时后杀子进程并等待；默认超时 5 秒，可配置。
+
+关键状态机位于 `app.rs` 的 `results_for_workflow` / `poll_workflow_events`。UI 永远不会等待脚本完成；也从不把脚本输出直接拼进 shell 命令（除非工作流作者显式选择 `placeholder` 并用 shell 解释器，这时应用 Alfred 位掩码转义）。
+
+### 剪贴板
+
+- `clipboard_enabled` 是 `Arc<AtomicBool>`，UI 切换时即时生效。
+- 监控线程仅在此标志为真时访问剪贴板，间隔 300ms；用“最近一次看到的文本”去重。
+- 主线程 lazy 创建另一个 `arboard::Clipboard` 来写入；这样在 X11/Wayland 下进程存活期间保持剪贴板所有者。
+- 历史用 JSON 持久化；写入、去重、保留期和数量上限由 `ClipboardHistory` 保证。文本上限 200 KB。
+
+### 全局快捷键与 IPC
+
+- X11、Windows 和 macOS 使用 `global-hotkey`（在 Linux 使用 X11 线程，Windows 使用注册热键线程，macOS 使用系统事件处理器）。事件回调只设置 `Wake` 原子标志并调用 `ctx.request_repaint()`，所有状态修改仍在 UI 线程。
+- Wayland 会话优先使用 XDG Desktop Portal 的 `org.freedesktop.portal.GlobalShortcuts`：`HotkeyService::with_wakers` 在检测到 `WAYLAND_DISPLAY` 或 `XDG_SESSION_TYPE=wayland` 后启动独立线程和 tokio 运行时，由 `ashpd` 完成 CreateSession、BindShortcuts，并监听 Activated。快捷键的 `preferred_trigger` 从 Kestrel 语法转换为 XDG shortcuts 语法（例如 `Alt+Space` → `ALT+space`），只使用 portal 允许的 `CTRL`、`ALT`、`SHIFT`、`LOGO` 与 xkbcommon keysym 名称。
+- xdg-desktop-portal 1.20+ 的 host app 注册要求：在创建 shortcut session 前，`platform/portal_identity.rs` 以应用 ID `dev.kestrel.Kestrel` 确认 `$XDG_DATA_HOME/applications/dev.kestrel.Kestrel.desktop` 存在（没有系统副本时写入带 `NoDisplay=true` 和标记的隐藏条目），并把自绘 256×256 图标写到用户的 hicolor 图标目录，然后通过 GlobalShortcuts 代理所在的同一 zbus 连接调用 `org.freedesktop.host.portal.Registry.Register`。沙箱应用跳过这一步；旧版 portal 没有该接口时继续兼容。
+- 每次修改热键都会创建新的 portal session；新绑定成功后才关闭旧 session，失败时旧 session 仍有效。后台线程通过两路回调与 UI 交互：Activated 回调唤醒启动器（与系统热键共用一条 `Wake` 路径），状态/重绘回调请求 UI 重绘而不误触发展示。设置页通过 `take_status` 接收 Bound/Failed 并更新配置；在设置页改键时，新值要等 portal 确认后才写入 `config.hotkey`。
+- Activated 事件携带的 `activation_token` 会与热键标志一起交给 UI 线程；`platform/wayland_activation.rs` 通过 `eframe::Frame` 的原始 Wayland handle，在同一个 `wl_display` 上使用独立事件队列调用 `xdg_activation_v1.activate(token, surface)`，使合成器可以恢复被最小化的现有窗口。没有 token 的唤起（例如 `--show` IPC）只发送 `RequestUserAttention` 作为尽力而为的回退。
+- 热键、托盘左键和托盘菜单的“Show / Hide Kestrel”共用同一个 `toggle` 标志。更新循环收到切换请求时，如果窗口尚未聚焦或已经最小化，就恢复/置前；如果窗口已经可见且聚焦，就最小化隐藏。`show_window`/`raise_window` 同时发送 `WindowLevel(AlwaysOnTop)` 和 `Focus`；Wayland 下窗口层级请求不可用，热键/托盘 token 通过 `xdg_activation_v1` 生效。
+- Linux 托盘图标由 `platform/tray.rs` 使用 `ksni` 实现为 StatusNotifierItem/AppIndicator，提供多种尺寸的 ARGB 图标以及“Show / Hide Kestrel”“Quit Kestrel”菜单项。`ksni` 在当前 tray 事件里通过 `current_xdg_activation_token()` 取得合成器的 activation token，再交给同一 `Wake` 路径，因此最小化后的窗口也能被托盘点击恢复。GNOME 需要启用 AppIndicator/KStatusNotifierItem 扩展。
+- portal 不可用、用户取消或桌面拒绝绑定时，状态变为 Failed：设置页显示持久提示，并建议把系统快捷键绑定到 `kestrel --show`；Wayland 下的 focus 策略限制见 [PLATFORM.md](PLATFORM.md)。
+- IPC 只监听 `127.0.0.1:47653` 的三条固定文本消息（`show`/`quit`/`reload`），不做文件传输或命令执行。无法绑定时只影响单实例唤起，并在设置页显示警告。
+- `--show` 或重复启动会尝试发送 `show`；成功后立即退出，由原实例负责唤起窗口。
+
+### 任务栏窗口与图标
+
+- 主窗口设置 `with_taskbar(true)`，并通过 `ViewportBuilder::with_icon` 与首帧 `ViewportCommand::Icon` 安装 `icons::app_icon()`。图标是 256×256 的 RGBA 位图：圆角琥珀色方块 + 深色几何 K，带 4×4 超采样边缘；不依赖字体或 Alfred 资源。
+- 启动器隐藏时不再调用 `Visible(false)`，而是发送 `Minimized(true)` 并清空查询/结果。窗口保持存活，任务栏/Dock 按钮与图标仍在；`show_window` 发送 `Minimized(false)`、重新居中、`Focus`。Wayland 上 `Minimized(false)` 是 winit 的 no-op，portal 唤起会依靠 activation token 完成恢复/提升。
+- 从任务栏恢复时，窗口获得焦点而不会经过 Kestrel 的 `--show` 路径。`update` 在隐藏状态下观察焦点从失去到恢复（或指针/键盘事件出现在仍可见的窗口上），然后调用同一套 `show_window` 重置逻辑。处于最小化状态时直接返回，不重绘，避免后台占用。
+- Linux 启动 `platform/tray.rs` 常驻托盘服务，窗口最小化后托盘图标仍在；通过 `ksni` 提供 StatusNotifierItem 图标和显示/隐藏/退出菜单。macOS 菜单栏和 Windows 托盘的独立常驻图标尚未实现；当前任务栏图标属于应用窗口本身。
+- `tests/tray_probe.rs` 是需 `--ignored` 运行的手动探针，配合 `tests/fixtures/mock_status_notifier_watcher.py` 验证 `org.kde.StatusNotifierItem` 服务注册到 watcher。
+
+## 性能要点
+
+1. **按需重绘**：没有动画时只响应输入、后台完成事件、toast 到期或自发请求；剪贴板轮询不强制 UI 刷新。
+2. **不阻塞 UI**：索引、脚本、剪贴板、IPC 都在独立线程；channel 只传拥有型数据。
+3. **缓存就绪**：文件索引缓存让首次搜索不需要等全量扫描；扫描在后台刷新。
+4. **O(mn) 模糊匹配**：每个查询-候选对使用一次滑窗动态规划；ASCII 路径避免分配和字符解码。文件候选预先保存小写版本，路径只按相对路径匹配，避免主目录公共前缀造成噪声。
+5. **最多两个字段**：文件搜索对名称与相对路径最多两次匹配，任何一次命中即可；应用搜索只对名称和“名称+关键字”做匹配。
+6. **有界资源**：索引条目、工作流 stdout/stderr、日志、结果数、超时、历史条数都有上限；不会无限增长。
+7. **脚本只运行需要的次数**：`filter_results=true` 是插件作者可选的“运行一次、本地过滤”，显著降低每键启动进程的成本；`queue_delay_ms` 可降低慢接口请求频率。
+8. **轻量渲染**：图标是用 egui Shape 绘制的几个几何形状；没有大位图/模糊/阴影纹理开销。真实应用图标按需解码为 64×64 纹理并缓存。
+
+当前在虚拟 X11 会话中的调试二进制实测：2 万条文件索引下普通查询（含“chrome”匹配、应用扫描）约 25ms；这些数字包含调试构建开销，release 模式会显著更低。性能瓶颈通常是磁盘上的首次索引构建和工作流脚本本身，而不是 UI。
+
+## 视觉设计
+
+- 主题令牌集中在 `theme.rs`：深/浅色背景、表面层级、边框、文字层级、accent 及派生色。强调色有 amber、teal、blue、rose、violet、lime 六种。
+- 窗口透明 + 圆角面板；阴影由 egui 绘制。透明效果需要合成窗口管理器；不透明时界面仍然清晰。
+- 字体：`fonts.rs` 在 Linux/macOS/Windows 的常见路径中查找 UI 字体、粗体和 CJK 字体（Noto Sans CJK、PingFang、微软雅黑等），未找到时保留 egui 默认字体。中文、日文、韩文结果在示例截图和测试中正常显示。
+- 图标：`icons.rs` 用路径/圆形/圆角矩形绘制 12 种类型图标和品牌标记，不依赖图标字体或外部资源。
+
+## 平台抽象
+
+- 应用发现：`platform/apps.rs`（Linux `.desktop` 解析与图标查找；macOS 应用目录递归；Windows 开始菜单/任务栏快捷方式）。
+- 打开与定位：`platform/open.rs`；Linux 用 `xdg-open` 与常见文件管理器，macOS 用 `open -R`，Windows 用 Explorer `/select`。
+- 系统命令：`platform/system.rs`。
+- 路径：`platform/paths.rs` 使用各平台惯例目录并支持环境变量覆盖，便于测试与便携部署。
+- 热键：`platform/hotkey.rs` 负责解析、X11/Windows/macOS 注册、Wayland portal 会话与错误恢复。默认 `Alt+Space` 避免与中文输入法常用的 `Ctrl+Space` 冲突；可在设置中更改。
+- Wayland 激活：`platform/wayland_activation.rs` 把 portal activation token 应用到当前窗口；使用原始 `wl_display` 指针和独立事件队列，避免接管 winit 的事件队列。
+
+## 错误处理
+
+- 应用层操作失败（打开、剪贴板、热键注册、导入、保存）都转换为 toast 或设置页消息，不 panic。
+- 工作流错误会生成可点击的 “Workflow failed” 结果（打开 Workflows 设置页查看日志）；后台 worker 启动失败也会回落为 UI 错误。
+- 索引线程/剪贴板线程失败会重试或显示错误；IPC 端口冲突不影响主功能。
+- 配置损坏时回退默认值并打印到 stderr；配置保存使用临时文件 + rename。
+
+## 测试策略
+
+- 纯逻辑在 `#[cfg(test)]` 中单测；`.alfredworkflow` 导入使用我们原创的测试夹具。
+- `tests/examples.rs` 端到端运行示例 Script Filter 与复制动作；缺少 Python 时跳过执行部分。
+- `tests/portal_probe.rs` 是需显式 `--ignored` 运行的 Wayland portal 探针；在没有真实桌面确认流程的环境里，可用 `tests/fixtures/mock_global_shortcuts.py` 这个本地 D-Bus mock portal 验证 host app 注册、CreateSession/BindShortcuts/Activated、activation token 以及第二次绑定。该测试在非 Linux 平台编译为空。
+- GUI 在 Linux Xvfb 下用 XTest 进行人工驱动的冒烟验证（键入、Enter、Esc、IPC、设置导航、明暗主题切换、复制到剪贴板后检查历史）。该验证脚本不属于产品代码。
