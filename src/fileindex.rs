@@ -15,7 +15,7 @@ use crate::fuzzy;
 use crate::platform::paths;
 use crate::util::{atomic_write, expand_tilde};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -85,6 +85,12 @@ fn skipped_dir(name: &str) -> bool {
         || lower.ends_with(".bundle")
 }
 
+#[cfg(windows)]
+fn is_windows_shortcut(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".lnk") || lower.ends_with(".url")
+}
+
 /// Build the index synchronously. Callers should run this on a worker thread.
 /// `progress` is called with the entry count every 512 discovered entries.
 pub fn build_index<F: FnMut(usize)>(config: &IndexConfig, mut progress: F) -> FileIndex {
@@ -129,6 +135,12 @@ pub fn build_index<F: FnMut(usize)>(config: &IndexConfig, mut progress: F) -> Fi
                     continue;
                 }
                 if is_dir && skipped_dir(&name) {
+                    continue;
+                }
+                // Windows shortcuts are application/URL launchers handled by
+                // the application index, not plain files.
+                #[cfg(windows)]
+                if !is_dir && is_windows_shortcut(&name) {
                     continue;
                 }
                 let path = entry.path();
@@ -350,6 +362,25 @@ mod tests {
         let index = build_index(&config, |_| {});
         assert_eq!(index.entries.len(), 5);
         assert!(index.truncated);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shortcuts_are_not_indexed_as_files() {
+        let root = temp_dir("shortcuts");
+        fs::write(root.join("Example.lnk"), "x").unwrap();
+        fs::write(root.join("Website.url"), "x").unwrap();
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        let config = IndexConfig {
+            roots: vec![root.clone()],
+            max_entries: 10,
+            max_depth: 2,
+            include_hidden: false,
+        };
+        let index = build_index(&config, |_| {});
+        assert_eq!(index.entries.len(), 1);
+        assert!(index.entries[0].path.ends_with("notes.txt"));
         let _ = fs::remove_dir_all(&root);
     }
 }

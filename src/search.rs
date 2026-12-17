@@ -204,16 +204,63 @@ fn system_command_item(command: SystemCommand) -> LauncherItem {
     item
 }
 
-fn builtin_command(query: &str) -> Option<CoreSearchResult> {
-    let lower = query.trim().to_lowercase();
-    let (item, section) = match lower.as_str() {
-        "lock" => (system_command_item(SystemCommand::LockScreen), "Commands"),
-        "sleep" => (system_command_item(SystemCommand::Sleep), "Commands"),
-        "emptytrash" | "empty trash" => {
-            (system_command_item(SystemCommand::EmptyTrash), "Commands")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuiltinCommand {
+    LockScreen,
+    Sleep,
+    EmptyTrash,
+    Reload,
+    Reindex,
+    Quit,
+}
+
+impl BuiltinCommand {
+    const ALL: [BuiltinCommand; 6] = [
+        BuiltinCommand::LockScreen,
+        BuiltinCommand::Sleep,
+        BuiltinCommand::EmptyTrash,
+        BuiltinCommand::Reload,
+        BuiltinCommand::Reindex,
+        BuiltinCommand::Quit,
+    ];
+
+    /// Exact keywords keep the single-command shortcut behaviour.
+    fn exact_keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::LockScreen => &["lock"],
+            Self::Sleep => &["sleep"],
+            Self::EmptyTrash => &["emptytrash", "empty trash"],
+            Self::Reload => &["reload"],
+            Self::Reindex => &["reindex"],
+            Self::Quit => &["quit", "exit"],
         }
-        "reload" => (
-            LauncherItem::new(
+    }
+
+    /// Broader keywords used when system commands are matched alongside apps
+    /// and files.
+    fn search_keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::LockScreen => &["lock screen", "lockscreen", "lock workstation", "lock"],
+            Self::Sleep => &["sleep mode", "sleep", "suspend"],
+            Self::EmptyTrash => &[
+                "empty trash",
+                "emptytrash",
+                "clear trash",
+                "recycle bin",
+                "trash",
+            ],
+            Self::Reload => &["reload workflows", "reload", "refresh"],
+            Self::Reindex => &["rebuild index", "reindex", "index files"],
+            Self::Quit => &["quit kestrel", "quit", "exit"],
+        }
+    }
+
+    fn item(self) -> LauncherItem {
+        match self {
+            Self::LockScreen => system_command_item(SystemCommand::LockScreen),
+            Self::Sleep => system_command_item(SystemCommand::Sleep),
+            Self::EmptyTrash => system_command_item(SystemCommand::EmptyTrash),
+            Self::Reload => LauncherItem::new(
                 "command:reload",
                 "Reload workflows and applications",
                 "Re-read workflows, the application index, and configuration",
@@ -221,10 +268,7 @@ fn builtin_command(query: &str) -> Option<CoreSearchResult> {
                 Action::ReloadWorkflows,
             )
             .with_badge("COMMAND"),
-            "Commands",
-        ),
-        "reindex" => (
-            LauncherItem::new(
+            Self::Reindex => LauncherItem::new(
                 "command:reindex",
                 "Rebuild the file index",
                 "Rescan your configured file search roots",
@@ -232,10 +276,7 @@ fn builtin_command(query: &str) -> Option<CoreSearchResult> {
                 Action::ReindexFiles,
             )
             .with_badge("COMMAND"),
-            "Commands",
-        ),
-        "quit" | "exit" => (
-            LauncherItem::new(
+            Self::Quit => LauncherItem::new(
                 "command:quit",
                 "Quit Kestrel",
                 "Stop the launcher and its background helpers",
@@ -243,14 +284,46 @@ fn builtin_command(query: &str) -> Option<CoreSearchResult> {
                 Action::Quit,
             )
             .with_badge("COMMAND"),
-            "Commands",
-        ),
-        _ => return None,
-    };
+        }
+    }
+}
+
+fn builtin_command(query: &str) -> Option<CoreSearchResult> {
+    let lower = query.trim().to_lowercase();
+    let command = BuiltinCommand::ALL
+        .into_iter()
+        .find(|command| command.exact_keywords().contains(&lower.as_str()))?;
     Some(CoreSearchResult {
-        items: vec![item],
-        section: section.into(),
+        items: vec![command.item()],
+        section: "Commands".into(),
     })
+}
+
+/// System commands that loosely match a normal query. They are ranked above
+/// applications and files so typing e.g. `trash` or `lock s` finds them first.
+fn builtin_command_hits(query_lower: &str) -> Vec<LauncherItem> {
+    if query_lower.chars().count() < 3 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for command in BuiltinCommand::ALL {
+        let mut best: Option<f32> = None;
+        for keyword in command.search_keywords() {
+            let matched = keyword.starts_with(query_lower) || keyword.contains(query_lower);
+            if !matched {
+                continue;
+            }
+            if let Some(score) = fuzzy::score_terms(query_lower, keyword) {
+                best = Some(best.map_or(score, |current: f32| current.max(score)));
+            }
+        }
+        if let Some(score) = best {
+            let mut item = command.item();
+            item.score = score;
+            hits.push(item);
+        }
+    }
+    hits
 }
 
 fn web_item(search: &crate::config::WebSearch, query: &str) -> LauncherItem {
@@ -350,6 +423,11 @@ fn app_item(app: &AppEntry, config: &Config, usage: &UsageStore, base_score: f32
     item
 }
 
+const TIER_CALCULATION: u8 = 0;
+const TIER_COMMAND: u8 = 1;
+const TIER_APPLICATION: u8 = 2;
+const TIER_FILE: u8 = 3;
+
 fn normal_results(
     query: &str,
     config: &Config,
@@ -358,7 +436,9 @@ fn normal_results(
     usage: &UsageStore,
 ) -> CoreSearchResult {
     let query_lower = query.to_lowercase();
-    let mut items: Vec<LauncherItem> = Vec::new();
+    // Results are grouped by kind priority first (calculator, system commands,
+    // applications, files) and ranked by relevance inside each group.
+    let mut ranked: Vec<(u8, LauncherItem)> = Vec::new();
 
     // Calculator result takes the top spot.
     if let Some(calc) = crate::calculator::evaluate_query(query) {
@@ -373,7 +453,12 @@ fn normal_results(
         .with_badge("CALC")
         .with_copy_text(copy_value);
         item.score = 10_000.0;
-        items.push(item);
+        ranked.push((TIER_CALCULATION, item));
+    }
+
+    // System commands (lock, sleep, empty trash, reload, reindex, quit).
+    for item in builtin_command_hits(&query_lower) {
+        ranked.push((TIER_COMMAND, item));
     }
 
     // Applications.
@@ -404,7 +489,7 @@ fn normal_results(
         };
         let mut item = app_item(app, config, usage, score + boost);
         item.score = score + boost;
-        items.push(item);
+        ranked.push((TIER_APPLICATION, item));
     }
 
     // Files.
@@ -436,16 +521,19 @@ fn normal_results(
             if config.usage_ranking {
                 item.score += usage.boost(&item.id);
             }
-            items.push(item);
+            ranked.push((TIER_FILE, item));
         }
     }
 
-    items.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    ranked.sort_by(|(tier_a, a), (tier_b, b)| {
+        tier_a.cmp(tier_b).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
-    items.truncate(config.max_results);
+    ranked.truncate(config.max_results);
+    let items: Vec<LauncherItem> = ranked.into_iter().map(|(_, item)| item).collect();
 
     if items.is_empty() {
         let fallbacks = web_fallback_items(query, config);
@@ -897,6 +985,80 @@ mod tests {
         );
         assert_eq!(result.items[0].title, "= 4");
         assert_eq!(result.items[0].kind, ItemKind::Calculation);
+    }
+
+    #[test]
+    fn applications_rank_above_matching_files() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let apps = vec![app("Notes")];
+        let files = FileIndex {
+            entries: vec![FileEntry {
+                path: PathBuf::from("/home/user/notes.txt"),
+                name_lower: "notes.txt".into(),
+                rel_lower: "notes.txt".into(),
+                is_dir: false,
+                size: 10,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        };
+        let result = core_search(
+            "notes",
+            &config,
+            &apps,
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].kind, ItemKind::Application);
+        assert_eq!(result.items[0].title, "Notes");
+        assert!(result.items.iter().any(|item| item.kind == ItemKind::File));
+    }
+
+    #[test]
+    fn system_commands_match_loosely_and_rank_first() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let apps = vec![app("Trash")];
+        let result = core_search(
+            "trash",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "Empty Trash");
+        assert_eq!(result.items[0].kind, ItemKind::Command);
+        assert_eq!(result.items[0].badge.as_deref(), Some("SYSTEM"));
+
+        let result = core_search(
+            "lock s",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "Lock Screen");
+
+        let result = core_search(
+            "lock",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.section, "Commands");
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].title, "Lock Screen");
     }
 
     #[test]

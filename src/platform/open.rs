@@ -121,6 +121,15 @@ pub fn launch(program: &str, args: &[String], cwd: Option<&Path>) -> Result<(), 
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let extension = Path::new(program)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(extension.as_deref(), Some("lnk") | Some("url")) {
+            // Shortcuts are shell objects, not direct executables.
+            return open::that_detached(program)
+                .map_err(|error| format!("Could not launch {program}: {error}"));
+        }
         // Not every launcher target is a console app, but this only prevents an
         // empty console window from flashing up.
         command.creation_flags(CREATE_NO_WINDOW);

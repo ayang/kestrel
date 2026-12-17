@@ -74,10 +74,24 @@ pub struct Theme {
     pub selection: Color32,
     pub selection_border: Color32,
     pub selected_text: Color32,
+    pub on_accent: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub danger: Color32,
     pub shadow: Shadow,
+    pub card_shadow: Shadow,
+}
+
+fn relative_luminance(color: Color32) -> f32 {
+    let linear = |value: u8| {
+        let channel = value as f32 / 255.0;
+        if channel <= 0.03928 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
 }
 
 impl Theme {
@@ -88,6 +102,11 @@ impl Theme {
             ((accent_hex(&config.accent) >> 8) & 0xFF) as u8,
             (accent_hex(&config.accent) & 0xFF) as u8,
         );
+        let on_accent = if relative_luminance(accent) > 0.34 {
+            Color32::from_rgb(0x14, 0x18, 0x20)
+        } else {
+            Color32::WHITE
+        };
         if config.dark_mode {
             let accent_bright = mix(accent, Color32::WHITE, 0.18);
             let text = Color32::from_rgb(0xF2, 0xF5, 0xF9);
@@ -126,6 +145,7 @@ impl Theme {
                     125,
                 ),
                 selected_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                on_accent,
                 success: Color32::from_rgb(0x62, 0xD2, 0x9B),
                 warning: Color32::from_rgb(0xF2, 0xC0, 0x6B),
                 danger: Color32::from_rgb(0xFF, 0x7A, 0x7A),
@@ -135,10 +155,16 @@ impl Theme {
                     spread: 0,
                     color: Color32::from_black_alpha(110),
                 },
+                card_shadow: Shadow {
+                    offset: [0, 2],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(36),
+                },
             }
         } else {
-            let accent_light = mix(accent, Color32::from_rgb(0x2A, 0x1A, 0x04), 0.34);
-            let text = Color32::from_rgb(0x1C, 0x21, 0x2A);
+            let accent_light = mix(accent, Color32::from_rgb(0x16, 0x22, 0x3A), 0.38);
+            let text = Color32::from_rgb(0x1B, 0x24, 0x33);
             Self {
                 dark: false,
                 accent,
@@ -147,41 +173,48 @@ impl Theme {
                     accent.r(),
                     accent.g(),
                     accent.b(),
-                    42,
+                    36,
                 ),
                 accent_border: Color32::from_rgba_unmultiplied(
                     accent_light.r(),
                     accent_light.g(),
                     accent_light.b(),
-                    170,
+                    150,
                 ),
-                panel: rgba(0xF7F5F0, opacity),
-                surface: rgba(0xFFFFFF, (opacity + 0.02).min(1.0)),
-                surface_alt: rgba(0xF1EEE7, (opacity + 0.02).min(1.0)),
-                raised: rgba(0xECE7DD, 0.95),
-                input_bg: rgba(0xFFFFFF, 0.72),
-                border: rgba(0xDFD9CE, 0.98),
-                border_strong: rgba(0xC8C0B1, 1.0),
+                panel: rgba(0xF3F5F9, opacity),
+                surface: rgba(0xFFFFFF, (opacity + 0.04).min(1.0)),
+                surface_alt: rgba(0xF0F3F8, (opacity + 0.03).min(1.0)),
+                raised: rgba(0xE7ECF4, 0.96),
+                input_bg: rgba(0xFFFFFF, 0.92),
+                border: rgba(0xDCE3EE, 0.98),
+                border_strong: rgba(0xC1CCDC, 1.0),
                 text,
-                muted: Color32::from_rgb(0x68, 0x70, 0x7D),
-                faint: Color32::from_rgb(0x95, 0x9C, 0xA8),
-                hover: rgba(0xEBE5D9, 0.80),
-                selection: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 50),
+                muted: Color32::from_rgb(0x5B, 0x67, 0x7A),
+                faint: Color32::from_rgb(0x8B, 0x96, 0xA8),
+                hover: rgba(0xE8EEF7, 0.90),
+                selection: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38),
                 selection_border: Color32::from_rgba_unmultiplied(
                     accent_light.r(),
                     accent_light.g(),
                     accent_light.b(),
                     150,
                 ),
-                selected_text: Color32::from_rgb(0x16, 0x1A, 0x20),
-                success: Color32::from_rgb(0x1F, 0x8A, 0x5B),
-                warning: Color32::from_rgb(0xA8, 0x6A, 0x00),
-                danger: Color32::from_rgb(0xC5, 0x3A, 0x3A),
+                selected_text: Color32::from_rgb(0x13, 0x1B, 0x2B),
+                on_accent,
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                warning: Color32::from_rgb(0xB4, 0x53, 0x09),
+                danger: Color32::from_rgb(0xDC, 0x26, 0x26),
                 shadow: Shadow {
-                    offset: [0, 10],
-                    blur: 32,
+                    offset: [0, 12],
+                    blur: 36,
                     spread: 0,
-                    color: Color32::from_black_alpha(50),
+                    color: Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, 42),
+                },
+                card_shadow: Shadow {
+                    offset: [0, 2],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, 20),
                 },
             }
         }
@@ -202,9 +235,9 @@ impl Theme {
         style
             .text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.0));
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 7.0);
-        style.spacing.interact_size = egui::vec2(36.0, 28.0);
+        style.spacing.item_spacing = egui::vec2(10.0, 7.0);
+        style.spacing.button_padding = egui::vec2(14.0, 8.0);
+        style.spacing.interact_size = egui::vec2(36.0, 34.0);
         style.spacing.scroll = egui::style::ScrollStyle::thin();
         style.spacing.menu_margin = egui::Margin::same(10);
         style.spacing.window_margin = egui::Margin::same(12);

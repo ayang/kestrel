@@ -8,8 +8,10 @@
 
 - **启动即用**：应用搜索、文件搜索、内联计算器/单位换算、网页搜索、剪贴板历史、文本片段、系统命令。
 - **真正的插件引擎**：原生 `workflow.json` 图模型 + 兼容 Alfred Script Filter JSON 结果格式和部分 `.alfredworkflow` 导入。
-- **原生桌面体验**：无边框浮层、自绘应用图标与任务栏按钮、深色/浅色主题、六种强调色、圆角矢量图标；使用系统 UI 字体并加载 CJK 字体。隐藏启动器时窗口最小化到任务栏/Dock，图标保留。
-- **Linux 托盘图标（AppIndicator / StatusNotifierItem）**：在支持 StatusNotifierItem 的桌面上提供常驻托盘图标，点击或菜单可显示/隐藏启动器，菜单还可以退出。GNOME 需要安装并启用 AppIndicator/KStatusNotifierItem 扩展（例如 `gnome-shell-extension-appindicator`）才会显示。
+- **原生桌面体验**：无边框浮层、自绘应用图标与任务栏按钮、深色/浅色主题（浅色模式采用冷灰蓝调色板）、六种强调色、圆角矢量图标；使用系统 UI 字体并加载 CJK 字体。空查询时只显示紧凑的搜索小窗口，输入后自动展开结果列表；搜索栏右侧是可直接点击的 `SETTINGS` 按钮。隐藏启动器时窗口最小化到任务栏/Dock，图标保留。
+- **Linux 托盘图标（AppIndicator / StatusNotifierItem）**：在支持 StatusNotifierItem 的桌面上提供常驻托盘图标，点击或菜单可显示/隐藏启动器，菜单还可以打开设置或退出。GNOME 需要安装并启用 AppIndicator/KStatusNotifierItem 扩展（例如 `gnome-shell-extension-appindicator`）才会显示。
+- **Windows 通知区域图标**：使用原生 Win32 `Shell_NotifyIconW`，左键点击切换启动器显示/隐藏，右键菜单可切换显示、打开设置或退出；Explorer 重启后会自动重新添加图标。Release 版 exe 使用 GUI 子系统，不会出现控制台窗口。
+- **搜索优先级**：结果按“计算器 → 系统命令 → 应用程序 → 文件”分组排序；系统命令支持 `trash`、`lock s`、`empty` 等宽松关键词匹配并优先展示，应用程序不会被大量文件结果压下去。Windows 通过 Shell 提取每个 `.lnk`/`.exe`/`.url` 应用各自的图标并缓存，桌面快捷方式也作为应用处理，文件索引不再把 `.lnk`/`.url` 当普通文件重复列出。
 - **Wayland 全局热键**：Linux Wayland 会话通过 XDG Desktop Portal 的 `GlobalShortcuts` 接口注册（支持确认对话框与重新绑定）；Kestrel 以 `dev.kestrel.Kestrel` 完成 host app 注册，并在需要时写入隐藏的 `$XDG_DATA_HOME/applications/dev.kestrel.Kestrel.desktop` 与 hicolor 图标，让 xdg-desktop-portal 1.20+ 和 Wayland 任务栏能识别身份与图标。portal 提供的 activation token 会被应用到现有 Wayland surface，因此热键可以恢复已最小化的启动器。没有该 portal 的桌面可回退到系统快捷键调用 `kestrel --show`。
 - **性能取向**：Rust + egui/glow，窗口按需重绘；文件索引在后台线程构建并缓存；搜索使用 O(query × target) 模糊匹配动态规划；脚本在独立工作线程中运行并带超时。
 - **隐私**：默认不记录剪贴板；没有遥测、账号或后台网络请求。只有你主动触发的网页搜索和插件脚本会访问外部资源。
@@ -56,7 +58,7 @@ cargo build --release
 
 | 功能 | 使用方式 | 说明 |
 | --- | --- | --- |
-| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop`；macOS 扫描 `.app`；Windows 扫描开始菜单快捷方式和可执行文件。Linux 支持解析 PNG 图标并显示，其他平台使用统一的类型图标块。 |
+| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop`；macOS 扫描 `.app`；Windows 扫描开始菜单、任务栏固定项、桌面快捷方式、WindowsApps 以及 `.lnk/.url/.exe`，并通过 Shell 提取每个应用自己的图标缓存为 PNG。Linux 支持解析 PNG 图标并显示，macOS 目前使用统一的类型图标块。 |
 | 文件搜索 | 直接输入，或 `open <名称>`、`find <名称>` | 后台索引主目录（可配置根目录、深度、数量上限）；跳过隐藏目录、符号链接和常见构建目录；结果可打开或定位。 |
 | 科学计算与换算 | `2+3*4`、`sqrt(144)`、`15% of 200`、`10 km to mi` | 完整递归下降解析器；支持括号、幂、一元负号、函数、常数和常用单位换算；无网络依赖。 |
 | 网页搜索 | `g`、`ddg`、`w`、`gh`、`yt` 后接查询 | 可在 `config.json` 中增加自定义搜索；无本地结果时可显示回退搜索。 |
@@ -64,7 +66,9 @@ cargo build --release
 | 文本片段 | 输入 `snip` 过滤 | 在设置页增删改；回车复制。**尚未实现**全局按键自动展开。 |
 | 系统命令 | `lock`、`sleep`、`emptytrash`、`reindex`、`reload`、`quit` | 按平台调用系统工具；`>` 前缀可在默认 shell 中执行命令。 |
 | 工作流 | 任意工作流关键字 | 原生 JSON 输入/动作图；见下节与 [插件文档](docs/PLUGINS.md)。 |
-| 任务栏 / 全局唤起 | `Esc` 最小化；`Alt+Space` 切换显示/置前/隐藏；点击任务栏或 Linux 托盘图标切换 | 运行期间窗口保留任务栏/Dock 按钮；自绘图标用作窗口图标。Wayland 热键走 portal；Linux 托盘图标走 StatusNotifierItem。 |
+| 任务栏 / 全局唤起 | `Esc` 最小化；`Alt+Space` 切换显示/置前/隐藏；点击任务栏、Linux/Windows 托盘图标切换 | 运行期间窗口保留任务栏/Dock 按钮；自绘图标用作窗口图标。Wayland 热键走 portal；Linux 托盘图标走 StatusNotifierItem；Windows 使用原生 Win32 通知区域图标（右键菜单包含显示/隐藏、设置、退出）。 |
+| 紧凑启动器 | 打开或清空搜索框 | 没有搜索内容时只显示一个小搜索窗口，开始输入后展开完整结果列表；右侧 `SETTINGS` 按钮或 `Ctrl+,` 可打开设置。 |
+| 失去焦点隐藏 | 设置 › General › Window | 开关 “Hide when switching apps”：开启后切换到其他程序时自动隐藏启动器（保存为 `hide_on_blur`）。 |
 | 查询历史 / 大字体 / 快速预览 / 联系人等 | — | 尚未实现，详见[支持矩阵](docs/PLATFORM.md)。 |
 
 ## 工作流（插件）
@@ -155,7 +159,7 @@ cargo build --release
 
 测试覆盖模糊匹配、计算器、文件索引、配置、桌面条目解析、剪贴板历史、工作流图校验、脚本执行/超时/转义、Alfred 导入安全边界、示例插件端到端运行、托盘图标元数据/ARGB 像素转换、热键切换判定，以及 CLI 的纯逻辑。另有手动探针 [tests/portal_probe.rs](tests/portal_probe.rs)，用于在真实 Wayland 会话或模拟的 GlobalShortcuts portal 上验证热键绑定、激活与重新绑定；[tests/tray_probe.rs](tests/tray_probe.rs) 配合 [tests/fixtures/mock_status_notifier_watcher.py](tests/fixtures/mock_status_notifier_watcher.py) 验证托盘服务向 StatusNotifierWatcher 注册。
 
-桌面界面在本机 Linux + Xvfb（软件 Mesa/llvmpipe）下做过实际启动、键入、IPC 唤起、复制动作、设置页、主题切换等交互验证，并验证了窗口图标写入 `_NET_WM_ICON`、隐藏后通过焦点恢复重新唤起，以及在模拟 GlobalShortcuts portal 下绑定、激活、改键和 host app id 注册。另外在真实 xdg-desktop-portal 1.21 上验证了：缺少 `dev.kestrel.Kestrel.desktop` 时 `Registry.Register` 返回 `App info not found`，写入隐藏桌面条目后注册成功。本机没有可用的真实 GNOME AppIndicator 顶栏，托盘服务已通过模拟 StatusNotifierWatcher 验证注册，但未在真实 GNOME 顶栏完成图标/菜单的截图观测。macOS 和 Windows 的代码路径通过平台 `cfg`、跨平台 crate 与 CI 矩阵准备，未在当前环境中实际链接运行。
+桌面界面在本机 Linux + Xvfb（软件 Mesa/llvmpipe）下做过实际启动、键入、IPC 唤起、复制动作、设置页、主题切换等交互验证，并验证了窗口图标写入 `_NET_WM_ICON`、隐藏后通过焦点恢复重新唤起，以及在模拟 GlobalShortcuts portal 下绑定、激活、改键和 host app id 注册。另外在真实 xdg-desktop-portal 1.21 上验证了：缺少 `dev.kestrel.Kestrel.desktop` 时 `Registry.Register` 返回 `App info not found`，写入隐藏桌面条目后注册成功。本机没有可用的真实 GNOME AppIndicator 顶栏，托盘服务已通过模拟 StatusNotifierWatcher 验证注册，但未在真实 GNOME 顶栏完成图标/菜单的截图观测。Windows 上在本机桌面会话构建并运行了 release exe：验证了通知区域图标可见且可点击切换、右键菜单退出、任务栏窗口图标、无控制台窗口、`Alt+Space` 全局热键的最小化/恢复/置前，以及 `kestrel --show` 唤起已最小化实例；CLI 子命令在终端与重定向下均能正常输出。另在真实 GUI 中验证了应用搜索优先于文件、每个应用显示从 Shell 提取的独立图标、桌面 `.lnk` 不再作为文件重复列出、`trash`/`lock s` 等系统命令模糊匹配优先展示，以及从搜索结果回车可正常启动 Notepad。还验证了空查询紧凑窗口、输入展开/清空回缩、右侧 `SETTINGS` 按钮、托盘菜单打开设置，以及开启 “Hide when switching apps” 后切换窗口自动隐藏。macOS 的代码路径通过平台 `cfg`、跨平台 crate 与 CI 矩阵准备，未在 macOS 主机上实际链接运行。
 
 ## 目录
 

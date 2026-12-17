@@ -13,18 +13,21 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, Tray};
 
 type ToggleCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
+type SettingsCallback = Arc<dyn Fn() + Send + Sync>;
 type QuitCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct KestrelTray {
     toggle: ToggleCallback,
+    settings: SettingsCallback,
     quit: QuitCallback,
     icons: Vec<Icon>,
 }
 
 impl KestrelTray {
-    fn new(toggle: ToggleCallback, quit: QuitCallback) -> Self {
+    fn new(toggle: ToggleCallback, settings: SettingsCallback, quit: QuitCallback) -> Self {
         Self {
             toggle,
+            settings,
             quit,
             icons: tray_icons(),
         }
@@ -107,6 +110,12 @@ impl Tray for KestrelTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "Settings…".into(),
+                activate: Box::new(|tray: &mut KestrelTray| (tray.settings)()),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Quit Kestrel".into(),
@@ -122,7 +131,11 @@ static TRAY_SERVICE: OnceLock<Mutex<Option<ksni::blocking::Handle<KestrelTray>>>
 
 /// Start the StatusNotifierItem service. The returned handle is kept in a
 /// process-lifetime slot so dropping it cannot stop the tray service.
-pub fn spawn(toggle: ToggleCallback, quit: QuitCallback) -> Result<(), String> {
+pub fn spawn(
+    toggle: ToggleCallback,
+    settings: SettingsCallback,
+    quit: QuitCallback,
+) -> Result<(), String> {
     let slot = TRAY_SERVICE.get_or_init(|| Mutex::new(None));
     let mut guard = slot
         .lock()
@@ -130,7 +143,7 @@ pub fn spawn(toggle: ToggleCallback, quit: QuitCallback) -> Result<(), String> {
     if guard.is_some() {
         return Ok(());
     }
-    let tray = KestrelTray::new(toggle, quit);
+    let tray = KestrelTray::new(toggle, settings, quit);
     let spawned = if crate::platform::portal_identity::running_in_sandbox() {
         tray.disable_dbus_name(true).spawn()
     } else {
@@ -152,22 +165,33 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn test_tray(toggles: Arc<AtomicUsize>, quits: Arc<AtomicUsize>) -> KestrelTray {
+    fn test_tray(
+        toggles: Arc<AtomicUsize>,
+        settings: Arc<AtomicUsize>,
+        quits: Arc<AtomicUsize>,
+    ) -> KestrelTray {
         let toggle: ToggleCallback = {
             let toggles = toggles.clone();
             Arc::new(move |_token| {
                 toggles.fetch_add(1, Ordering::SeqCst);
             })
         };
+        let settings: SettingsCallback = Arc::new(move || {
+            settings.fetch_add(1, Ordering::SeqCst);
+        });
         let quit: QuitCallback = Arc::new(move || {
             quits.fetch_add(1, Ordering::SeqCst);
         });
-        KestrelTray::new(toggle, quit)
+        KestrelTray::new(toggle, settings, quit)
     }
 
     #[test]
     fn pixmaps_are_argb_and_cover_panel_sizes() {
-        let tray = test_tray(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let tray = test_tray(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let icons = tray.icon_pixmap();
         assert!(icons.iter().any(|icon| icon.width == 22));
         assert!(icons.iter().any(|icon| icon.width == 256));
@@ -184,10 +208,11 @@ mod tests {
     }
 
     #[test]
-    fn activate_and_menu_toggle_or_quit() {
+    fn activate_and_menu_toggle_settings_or_quit() {
         let toggles = Arc::new(AtomicUsize::new(0));
+        let settings = Arc::new(AtomicUsize::new(0));
         let quits = Arc::new(AtomicUsize::new(0));
-        let mut tray = test_tray(toggles.clone(), quits.clone());
+        let mut tray = test_tray(toggles.clone(), settings.clone(), quits.clone());
         tray.activate(0, 0);
         assert_eq!(toggles.load(Ordering::SeqCst), 1);
 
@@ -196,19 +221,27 @@ mod tests {
             &menu[0],
             MenuItem::Standard(item) if item.label == "Show / Hide Kestrel"
         ));
-        assert!(matches!(&menu[1], MenuItem::Separator));
         assert!(matches!(
-            &menu[2],
+            &menu[1],
+            MenuItem::Standard(item) if item.label == "Settings…"
+        ));
+        assert!(matches!(&menu[2], MenuItem::Separator));
+        assert!(matches!(
+            &menu[3],
             MenuItem::Standard(item) if item.label == "Quit Kestrel"
         ));
 
         if let MenuItem::Standard(item) = &menu[0] {
             (item.activate)(&mut tray);
         }
-        if let MenuItem::Standard(item) = &menu[2] {
+        if let MenuItem::Standard(item) = &menu[1] {
+            (item.activate)(&mut tray);
+        }
+        if let MenuItem::Standard(item) = &menu[3] {
             (item.activate)(&mut tray);
         }
         assert_eq!(toggles.load(Ordering::SeqCst), 2);
+        assert_eq!(settings.load(Ordering::SeqCst), 1);
         assert_eq!(quits.load(Ordering::SeqCst), 1);
     }
 }

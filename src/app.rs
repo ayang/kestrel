@@ -33,10 +33,14 @@ use crate::workflows::model::{ArgumentMode, Object, ScriptFilter, Workflow};
 use crate::workflows::WorkflowManager;
 use crate::{fonts, icons};
 
+pub const COMPACT_WINDOW_SIZE: [f32; 2] = [620.0, 108.0];
+pub const LAUNCHER_WINDOW_SIZE: [f32; 2] = [760.0, 580.0];
+const COMPACT_SIZE: Vec2 = Vec2::new(620.0, 108.0);
 const LAUNCHER_SIZE: Vec2 = Vec2::new(760.0, 580.0);
-const SETTINGS_SIZE: Vec2 = Vec2::new(960.0, 700.0);
+const SETTINGS_SIZE: Vec2 = Vec2::new(960.0, 740.0);
 const ROW_HEIGHT: f32 = 60.0;
 const FOOTER_HEIGHT: f32 = 26.0;
+const CONTROL_HEIGHT: f32 = 34.0;
 const MAX_WORKFLOW_LOGS: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +79,10 @@ struct SettingsMessage {
 struct Wake {
     ctx: OnceLock<Context>,
     toggle: AtomicBool,
+    tray_toggle: AtomicBool,
     toggle_token: Mutex<Option<String>>,
     show: AtomicBool,
+    settings: AtomicBool,
     quit: AtomicBool,
     reload: AtomicBool,
 }
@@ -106,8 +112,23 @@ impl Wake {
         self.repaint();
     }
 
+    fn trigger_tray_toggle_with_token(&self, token: Option<String>) {
+        if let Some(token) = token {
+            if let Ok(mut pending) = self.toggle_token.lock() {
+                *pending = Some(token);
+            }
+        }
+        self.tray_toggle.store(true, Ordering::SeqCst);
+        self.repaint();
+    }
+
     fn trigger_show(&self) {
         self.show.store(true, Ordering::SeqCst);
+        self.repaint();
+    }
+
+    fn trigger_settings(&self) {
+        self.settings.store(true, Ordering::SeqCst);
         self.repaint();
     }
 
@@ -125,6 +146,10 @@ impl Wake {
         self.toggle.swap(false, Ordering::SeqCst)
     }
 
+    fn take_tray_toggle(&self) -> bool {
+        self.tray_toggle.swap(false, Ordering::SeqCst)
+    }
+
     fn take_toggle_token(&self) -> Option<String> {
         self.toggle_token
             .lock()
@@ -134,6 +159,10 @@ impl Wake {
 
     fn take_show(&self) -> bool {
         self.show.swap(false, Ordering::SeqCst)
+    }
+
+    fn take_settings(&self) -> bool {
+        self.settings.swap(false, Ordering::SeqCst)
     }
 
     fn take_quit(&self) -> bool {
@@ -147,6 +176,13 @@ impl Wake {
 
 fn toggle_should_hide(hidden: bool, focused: Option<bool>, minimized: Option<bool>) -> bool {
     !hidden && focused == Some(true) && minimized != Some(true)
+}
+
+/// Tray clicks activate the taskbar, which blurs the launcher before the tray
+/// callback arrives. Toggle based on visibility rather than focus so clicking
+/// the icon (or its "Show / Hide" menu item) still hides a visible launcher.
+fn tray_toggle_should_hide(hidden: bool, minimized: Option<bool>) -> bool {
+    !hidden && minimized != Some(true)
 }
 
 #[derive(Debug)]
@@ -290,6 +326,7 @@ pub struct KestrelApp {
 
     hidden: bool,
     hidden_focus_lost: bool,
+    compact_window: bool,
     positioned: bool,
     last_show_at: Instant,
     auto_hide_at: Option<Instant>,
@@ -327,8 +364,11 @@ impl KestrelApp {
             let wake = wake.clone();
             Arc::new(move |token| wake.trigger_toggle_with_token(token))
         };
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let tray_toggle = toggle_waker.clone();
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        let tray_toggle: Arc<dyn Fn(Option<String>) + Send + Sync> = {
+            let wake = wake.clone();
+            Arc::new(move |token| wake.trigger_tray_toggle_with_token(token))
+        };
         let repaint_waker: Arc<dyn Fn() + Send + Sync> = {
             let wake = wake.clone();
             Arc::new(move || wake.repaint())
@@ -385,11 +425,14 @@ impl KestrelApp {
             }
         };
 
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         let tray_error = {
+            let wake_settings = wake.clone();
+            let tray_settings: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || wake_settings.trigger_settings());
             let wake_quit = wake.clone();
             let tray_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_quit.trigger_quit());
-            match crate::platform::tray::spawn(tray_toggle, tray_quit) {
+            match crate::platform::tray::spawn(tray_toggle, tray_settings, tray_quit) {
                 Ok(()) => None,
                 Err(error) => {
                     eprintln!("kestrel: {error}");
@@ -397,7 +440,7 @@ impl KestrelApp {
                 }
             }
         };
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
         let tray_error: Option<String> = None;
         if let Some(message) = tray_error {
             global_notice = Some(match global_notice {
@@ -454,6 +497,7 @@ impl KestrelApp {
             workflow_logs: Vec::new(),
             hidden: false,
             hidden_focus_lost: false,
+            compact_window: true,
             positioned: false,
             last_show_at: now,
             auto_hide_at: None,
@@ -1572,6 +1616,7 @@ impl KestrelApp {
         self.hidden = false;
         self.hidden_focus_lost = false;
         self.in_settings = false;
+        self.compact_window = true;
         self.query.clear();
         self.selected = 0;
         self.active_workflow = None;
@@ -1584,11 +1629,26 @@ impl KestrelApp {
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(LAUNCHER_SIZE));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(COMPACT_SIZE));
         self.position_window(ctx, false);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.input_focus_pending = true;
         self.update_results(ctx);
+        ctx.request_repaint();
+    }
+
+    fn sync_launcher_size(&mut self, ctx: &Context) {
+        if self.in_settings {
+            return;
+        }
+        let compact = self.query.trim().is_empty();
+        if compact == self.compact_window {
+            return;
+        }
+        self.compact_window = compact;
+        let size = if compact { COMPACT_SIZE } else { LAUNCHER_SIZE };
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        self.position_window(ctx, false);
         ctx.request_repaint();
     }
 
@@ -1625,6 +1685,8 @@ impl KestrelApp {
     fn position_window(&mut self, ctx: &Context, settings: bool) {
         let size = if settings {
             SETTINGS_SIZE
+        } else if self.compact_window {
+            COMPACT_SIZE
         } else {
             LAUNCHER_SIZE
         };
@@ -1642,6 +1704,7 @@ impl KestrelApp {
 
     fn open_settings(&mut self, ctx: &Context, tab: SettingsTab) {
         self.in_settings = true;
+        self.compact_window = false;
         self.settings_tab = tab;
         self.settings_message = None;
         self.confirm_remove = None;
@@ -1664,9 +1727,12 @@ impl KestrelApp {
             return;
         }
         self.in_settings = false;
+        self.compact_window = true;
+        self.query.clear();
+        self.selected = 0;
         self.settings_message = None;
         self.confirm_remove = None;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(LAUNCHER_SIZE));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(COMPACT_SIZE));
         self.position_window(ctx, false);
         self.last_show_at = Instant::now();
         self.input_focus_pending = true;
@@ -1775,6 +1841,9 @@ impl KestrelApp {
             self.hide_window(ctx);
             return;
         }
+        if self.query.trim().is_empty() {
+            return;
+        }
         if actions.copy {
             self.secondary_copy();
             return;
@@ -1859,7 +1928,7 @@ impl KestrelApp {
                             if self.query.is_empty() { theme.muted } else { theme.accent_bright },
                         );
                     }
-                    let pill_reserved = 96.0;
+                    let pill_reserved = 116.0;
                     let text_rect = Rect::from_min_max(
                         Pos2::new(search_rect.left() + 38.0, search_rect.top() + 2.0),
                         Pos2::new(search_rect.right() - pill_reserved, search_rect.bottom() - 2.0),
@@ -1890,42 +1959,69 @@ impl KestrelApp {
                         self.scroll_to_selected = false;
                         self.auto_hide_at = None;
                         self.update_results(ctx);
+                        self.sync_launcher_size(ctx);
                     }
-                    {
-                        let running = self.pending_filter.is_some()
-                            || self.active_workflow.as_ref().is_some_and(|active| active.waiting)
-                            || self.pending_action.is_some();
-                        let is_workflow = self.active_workflow.is_some()
-                            || self.workflows.match_trigger(&self.query).is_some();
-                        let label = if running {
-                            "RUNNING"
-                        } else if is_workflow {
-                            "WORKFLOW"
-                        } else {
-                            "KESTREL"
-                        };
+                    let settings_clicked = {
                         let painter = ui.painter().clone();
-                        let galley = painter.layout_no_wrap(label.to_string(), theme::bold(10.0), theme.accent_bright);
-                        let pill_size = Vec2::new(galley.size().x + 24.0, 25.0);
+                        let label = "SETTINGS";
+                        let galley = painter.layout_no_wrap(
+                            label.to_string(),
+                            theme::bold(10.0),
+                            theme.accent_bright,
+                        );
+                        let icon_width = 14.0;
+                        let pill_size = Vec2::new(galley.size().x + icon_width + 28.0, 26.0);
                         let pill = Rect::from_center_size(
-                            Pos2::new(search_rect.right() - pill_size.x * 0.5 - 2.0, search_rect.center().y),
+                            Pos2::new(
+                                search_rect.right() - pill_size.x * 0.5 - 2.0,
+                                search_rect.center().y,
+                            ),
                             pill_size,
                         );
-                        painter.rect_filled(pill, CornerRadius::same(13), theme.accent_soft);
+                        let response = ui.interact(
+                            pill,
+                            Id::new("kestrel_open_settings"),
+                            Sense::click(),
+                        );
+                        let response = response.on_hover_text("Open settings (Ctrl+,)");
+                        let fill = if response.hovered() {
+                            theme.hover
+                        } else {
+                            theme.accent_soft
+                        };
+                        painter.rect_filled(pill, CornerRadius::same(13), fill);
                         painter.rect_stroke(
                             pill,
                             CornerRadius::same(13),
                             Stroke::new(1.0_f32, theme.accent_border),
                             StrokeKind::Inside,
                         );
+                        let icon_center = Pos2::new(
+                            pill.left() + 18.0,
+                            pill.center().y,
+                        );
+                        icons::paint_settings(
+                            &painter,
+                            icon_center,
+                            7.0,
+                            theme.accent_bright,
+                        );
                         painter.galley(
                             Pos2::new(
-                                pill.center().x - galley.size().x * 0.5,
+                                icon_center.x + 12.0,
                                 pill.center().y - galley.size().y * 0.5,
                             ),
                             galley,
                             theme.accent_bright,
                         );
+                        response.clicked()
+                    };
+                    if settings_clicked {
+                        self.open_settings(ctx, SettingsTab::General);
+                        return;
+                    }
+                    if self.query.trim().is_empty() {
+                        return;
                     }
                     // Hairline under the search bar.
                     {
@@ -2378,7 +2474,7 @@ impl KestrelApp {
                         Button::new(
                             RichText::new("Done")
                                 .font(theme::bold(13.0))
-                                .color(Color32::from_rgb(0x18, 0x15, 0x0E)),
+                                .color(theme.on_accent),
                         )
                         .fill(theme.accent)
                         .stroke(Stroke::new(1.0_f32, theme.accent_border))
@@ -2391,18 +2487,18 @@ impl KestrelApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
                         ui.allocate_ui_with_layout(
-                            Vec2::new(196.0, body_height),
+                            Vec2::new(214.0, body_height),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                Frame::NONE.inner_margin(Margin::symmetric(14, 18)).show(
+                                Frame::NONE.inner_margin(Margin::symmetric(16, 20)).show(
                                     ui,
                                     |ui| {
-                                        ui.set_width(168.0);
-                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        ui.set_width(182.0);
+                                        ui.spacing_mut().item_spacing.y = 7.0;
                                         let current = self.settings_tab;
                                         for tab in SettingsTab::ALL {
                                             let (rect, response) = ui.allocate_exact_size(
-                                                Vec2::new(168.0, 38.0),
+                                                Vec2::new(182.0, 40.0),
                                                 Sense::click(),
                                             );
                                             let selected = tab == current;
@@ -2410,27 +2506,20 @@ impl KestrelApp {
                                             if selected {
                                                 painter.rect_filled(
                                                     rect,
-                                                    CornerRadius::same(10),
+                                                    CornerRadius::same(11),
                                                     theme.accent_soft,
+                                                );
+                                                painter.rect_stroke(
+                                                    rect,
+                                                    CornerRadius::same(11),
+                                                    Stroke::new(1.0_f32, theme.accent_border),
+                                                    StrokeKind::Inside,
                                                 );
                                             } else if response.hovered() {
                                                 painter.rect_filled(
                                                     rect,
-                                                    CornerRadius::same(10),
+                                                    CornerRadius::same(11),
                                                     theme.hover,
-                                                );
-                                            }
-                                            if selected {
-                                                painter.rect_filled(
-                                                    Rect::from_min_size(
-                                                        Pos2::new(
-                                                            rect.left(),
-                                                            rect.center().y - 10.0,
-                                                        ),
-                                                        Vec2::new(3.0, 20.0),
-                                                    ),
-                                                    CornerRadius::same(2),
-                                                    theme.accent,
                                                 );
                                             }
                                             let tile = Rect::from_min_size(
@@ -2461,7 +2550,7 @@ impl KestrelApp {
                                                 },
                                             );
                                             painter.text(
-                                                Pos2::new(tile.right() + 10.0, rect.center().y),
+                                                Pos2::new(tile.right() + 11.0, rect.center().y),
                                                 Align2::LEFT_CENTER,
                                                 tab.label(),
                                                 if selected {
@@ -2475,9 +2564,9 @@ impl KestrelApp {
                                                 next_tab = Some(tab);
                                             }
                                         }
-                                        ui.add_space(10.0);
+                                        ui.add_space(12.0);
                                         ui.separator();
-                                        ui.add_space(8.0);
+                                        ui.add_space(10.0);
                                         ui.label(
                                             RichText::new(format!(
                                                 "Kestrel {}",
@@ -2505,67 +2594,77 @@ impl KestrelApp {
                             Vec2::new(ui.available_width(), body_height),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                Frame::NONE.inner_margin(Margin::symmetric(26, 18)).show(
+                                Frame::NONE.inner_margin(Margin::symmetric(30, 22)).show(
                                     ui,
                                     |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ScrollArea::vertical()
-                                            .id_salt("kestrel_settings_scroll")
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                let tab = self.settings_tab;
-                                                let (title, description) = settings_tab_info(tab);
-                                                ui.label(
-                                                    RichText::new(title)
-                                                        .font(theme::bold(21.0))
-                                                        .color(theme.text),
-                                                );
-                                                ui.add_space(2.0);
-                                                ui.label(
-                                                    RichText::new(description)
-                                                        .font(egui::FontId::proportional(12.5))
-                                                        .color(theme.muted),
-                                                );
-                                                ui.add_space(10.0);
-                                                if let Some(message) = self.settings_message.clone()
-                                                {
-                                                    settings_banner(
-                                                        ui,
-                                                        theme,
-                                                        &message.text,
-                                                        message.error,
-                                                    );
-                                                }
-                                                ui.add_space(4.0);
-                                                match tab {
-                                                    SettingsTab::General => {
-                                                        self.settings_general(ui, ctx, theme)
-                                                    }
-                                                    SettingsTab::Appearance => {
-                                                        self.settings_appearance(ui, ctx, theme)
-                                                    }
-                                                    SettingsTab::Files => {
-                                                        self.settings_files(ui, ctx, theme)
-                                                    }
-                                                    SettingsTab::Clipboard => {
-                                                        self.settings_clipboard(ui, ctx, theme)
-                                                    }
-                                                    SettingsTab::Workflows => {
-                                                        self.settings_workflows(ui, ctx, theme)
-                                                    }
-                                                    SettingsTab::About => {
-                                                        self.settings_about(ui, ctx, theme)
-                                                    }
-                                                }
-                                                ui.add_space(18.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Changes are saved automatically.",
-                                                    )
-                                                    .font(egui::FontId::proportional(10.5))
-                                                    .color(theme.faint),
-                                                );
-                                            });
+                                        let content_width = ui.available_width().min(660.0);
+                                        let content_height = ui.available_height();
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(content_width, content_height),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.set_width(content_width);
+                                                ScrollArea::vertical()
+                                                    .id_salt("kestrel_settings_scroll")
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        let tab = self.settings_tab;
+                                                        let (title, description) =
+                                                            settings_tab_info(tab);
+                                                        ui.label(
+                                                            RichText::new(title)
+                                                                .font(theme::bold(22.0))
+                                                                .color(theme.text),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(description)
+                                                                .font(egui::FontId::proportional(
+                                                                    12.5,
+                                                                ))
+                                                                .color(theme.muted),
+                                                        );
+                                                        ui.add_space(14.0);
+                                                        if let Some(message) =
+                                                            self.settings_message.clone()
+                                                        {
+                                                            settings_banner(
+                                                                ui,
+                                                                theme,
+                                                                &message.text,
+                                                                message.error,
+                                                            );
+                                                            ui.add_space(6.0);
+                                                        }
+                                                        match tab {
+                                                            SettingsTab::General => self
+                                                                .settings_general(ui, ctx, theme),
+                                                            SettingsTab::Appearance => self
+                                                                .settings_appearance(
+                                                                    ui, ctx, theme,
+                                                                ),
+                                                            SettingsTab::Files => {
+                                                                self.settings_files(ui, ctx, theme)
+                                                            }
+                                                            SettingsTab::Clipboard => self
+                                                                .settings_clipboard(ui, ctx, theme),
+                                                            SettingsTab::Workflows => self
+                                                                .settings_workflows(ui, ctx, theme),
+                                                            SettingsTab::About => {
+                                                                self.settings_about(ui, ctx, theme)
+                                                            }
+                                                        }
+                                                        ui.add_space(14.0);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Changes are saved automatically.",
+                                                            )
+                                                            .font(egui::FontId::proportional(10.5))
+                                                            .color(theme.faint),
+                                                        );
+                                                    });
+                                            },
+                                        );
                                     },
                                 );
                             },
@@ -2586,7 +2685,7 @@ impl KestrelApp {
     fn settings_general(&mut self, ui: &mut Ui, ctx: &Context, theme: &Theme) {
         if let Some(notice) = self.global_notice.clone() {
             settings_banner(ui, theme, &notice, true);
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
         let mut apply_hotkey = false;
         let portal_backend = self.hotkey.is_portal();
@@ -2605,30 +2704,37 @@ impl KestrelApp {
                     "Summon Kestrel from any application. Works on Windows, macOS and X11 desktops."
                 },
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.add(
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.add_sized(
+                    [240.0, CONTROL_HEIGHT],
                     TextEdit::singleline(&mut self.settings_hotkey)
                         .id(Id::new("settings_hotkey"))
                         .font(egui::FontId::monospace(13.0))
-                        .desired_width(220.0)
+                        .margin(Margin::symmetric(10, 4))
+                        .vertical_align(Align::Center)
                         .hint_text("Ctrl+Space"),
                 );
                 if ui
                     .add(
-                        Button::new("Apply")
-                            .fill(theme.accent_soft)
-                            .stroke(Stroke::new(1.0_f32, theme.accent_border)),
+                        Button::new(RichText::new("Apply").color(theme.on_accent))
+                            .fill(theme.accent)
+                            .stroke(Stroke::new(1.0_f32, theme.accent_border))
+                            .min_size(Vec2::new(84.0, CONTROL_HEIGHT)),
                     )
                     .clicked()
                 {
                     apply_hotkey = true;
                 }
-                if ui.button("Default").clicked() {
+                if ui
+                    .add(Button::new("Reset to default").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .clicked()
+                {
                     self.settings_hotkey = Config::default().hotkey;
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             settings_hint(
                 ui,
                 theme,
@@ -2644,31 +2750,40 @@ impl KestrelApp {
 
         let mut changed = false;
         settings_card(ui, theme, |ui| {
-            settings_heading(ui, theme, "Search behaviour");
-            changed |= ui
-                .checkbox(
-                    &mut self.config.show_web_fallbacks,
-                    "Offer web searches when nothing local matches",
+            settings_heading(ui, theme, "Window");
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Hide when switching apps",
+                "Automatically hide the launcher when another application gets focus.",
+                &mut self.config.hide_on_blur,
+            );
+        });
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Search results");
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Web fallbacks",
+                "Offer web searches when nothing local matches.",
+                &mut self.config.show_web_fallbacks,
+            );
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Usage ranking",
+                "Learn from usage and rank frequently used results higher.",
+                &mut self.config.usage_ranking,
+            );
+            changed |= settings_slider_row(ui, theme, "Maximum results", None, |ui| {
+                styled_slider(
+                    ui,
+                    theme,
+                    &mut self.config.max_results,
+                    20..=120,
+                    "max_results",
                 )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.config.usage_ranking,
-                    "Learn from usage and rank frequently used results higher",
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.max_results, 20..=120)
-                        .text("Maximum results"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.config.hide_on_blur,
-                    "Minimize the launcher when it loses focus",
-                )
-                .changed();
+            });
         });
         if changed {
             self.mark_config_dirty();
@@ -2686,36 +2801,47 @@ impl KestrelApp {
         let mut reload_workflows = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Status");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                settings_stat(ui, theme, "Applications", &format_count(apps_count));
+                settings_stat(ui, theme, "Workflows", &format_count(workflow_count));
+                settings_stat(ui, theme, "Triggers", &format_count(trigger_count));
+                settings_stat(ui, theme, "Files indexed", &format_count(files_count));
+            });
+            ui.add_space(8.0);
+            let file_status = if !self.config.file_index_enabled {
+                "File index disabled".to_string()
+            } else if files_indexing {
+                "File index is rebuilding in the background".to_string()
+            } else if files_ready {
+                format!("File index ready · {} entries", format_count(files_count))
+            } else {
+                "File index has not been built yet".to_string()
+            };
             ui.label(
-                RichText::new(format!(
-                    "{} applications · {} workflows ({} triggers)",
-                    apps_count, workflow_count, trigger_count
-                ))
-                .font(egui::FontId::proportional(12.5))
-                .color(theme.text),
+                RichText::new(file_status)
+                    .font(egui::FontId::proportional(12.0))
+                    .color(theme.muted),
             );
-            ui.label(
-                RichText::new(if !self.config.file_index_enabled {
-                    "File index disabled".to_string()
-                } else if files_indexing {
-                    "File index is rebuilding in the background".to_string()
-                } else if files_ready {
-                    format!("File index ready · {} entries", format_count(files_count))
-                } else {
-                    "File index has not been built yet".to_string()
-                })
-                .font(egui::FontId::proportional(12.0))
-                .color(theme.muted),
-            );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             settings_hint(ui, theme, &format!("Config: {config_path}"));
             settings_hint(ui, theme, &format!("Data: {data_path}"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Refresh applications").clicked() {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if ui
+                    .add(
+                        Button::new("Refresh applications")
+                            .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                    )
+                    .clicked()
+                {
                     refresh_apps = true;
                 }
-                if ui.button("Reload workflows").clicked() {
+                if ui
+                    .add(Button::new("Reload workflows").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .clicked()
+                {
                     reload_workflows = true;
                 }
             });
@@ -2742,6 +2868,7 @@ impl KestrelApp {
         let mut changed = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Theme");
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if choice_chip(ui, theme, "Dark", self.config.dark_mode).clicked() {
                     self.config.dark_mode = true;
@@ -2752,8 +2879,9 @@ impl KestrelApp {
                     changed = true;
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             settings_heading(ui, theme, "Accent colour");
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 for (id, name, hex) in ACCENTS {
                     let selected = self.config.accent == id;
@@ -2763,18 +2891,19 @@ impl KestrelApp {
                         (hex & 0xFF) as u8,
                     );
                     let (rect, response) =
-                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
                     let center = rect.center();
                     let painter = ui.painter().clone();
                     if selected {
-                        painter.circle_stroke(center, 17.0, Stroke::new(2.0_f32, color));
-                        painter.circle_filled(center, 13.0, color);
+                        painter.circle_filled(center, 16.0, theme.surface);
+                        painter.circle_stroke(center, 17.5, Stroke::new(2.0_f32, color));
+                        painter.circle_filled(center, 12.5, color);
                     } else {
                         painter.circle_filled(center, 13.0, color);
                         if response.hovered() {
                             painter.circle_stroke(
                                 center,
-                                16.0,
+                                16.5,
                                 Stroke::new(1.0_f32, theme.border_strong),
                             );
                         }
@@ -2786,19 +2915,23 @@ impl KestrelApp {
                     }
                 }
             });
-            ui.add_space(10.0);
-            settings_heading(ui, theme, "Window");
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.opacity, 0.65..=1.0)
-                        .fixed_decimals(2)
-                        .text("Panel opacity"),
-                )
-                .changed();
-            settings_hint(
+            ui.add_space(14.0);
+            changed |= settings_slider_row(
                 ui,
                 theme,
-                "Transparency requires a compositing window manager. The launcher stays readable at every setting.",
+                "Panel opacity",
+                Some(
+                    "Transparency requires a compositing window manager. The launcher stays readable at every setting.",
+                ),
+                |ui| {
+                    styled_slider(
+                        ui,
+                        theme,
+                        &mut self.config.opacity,
+                        0.65..=1.0,
+                        "opacity",
+                    )
+                },
             );
         });
         if changed {
@@ -2807,38 +2940,37 @@ impl KestrelApp {
 
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Preview");
-            let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width().min(420.0), 62.0),
-                Sense::hover(),
-            );
+            ui.add_space(4.0);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
             let painter = ui.painter().clone();
-            painter.rect_filled(rect, CornerRadius::same(12), theme.selection);
+            painter.rect_filled(rect, CornerRadius::same(14), theme.selection);
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(12),
+                CornerRadius::same(14),
                 Stroke::new(1.0_f32, theme.selection_border),
                 StrokeKind::Inside,
             );
             let icon_rect = Rect::from_center_size(
-                Pos2::new(rect.left() + 34.0, rect.center().y),
-                Vec2::splat(38.0),
+                Pos2::new(rect.left() + 38.0, rect.center().y),
+                Vec2::splat(40.0),
             );
             icons::paint_kind_tile(&painter, icon_rect, ItemKind::Application, theme, true);
             painter.text(
-                Pos2::new(icon_rect.right() + 14.0, rect.center().y - 10.0),
+                Pos2::new(icon_rect.right() + 16.0, rect.center().y - 10.0),
                 Align2::LEFT_CENTER,
                 "Kestrel",
                 theme::bold(15.5),
                 theme.text,
             );
             painter.text(
-                Pos2::new(icon_rect.right() + 14.0, rect.center().y + 12.0),
+                Pos2::new(icon_rect.right() + 16.0, rect.center().y + 12.0),
                 Align2::LEFT_CENTER,
                 "Fast, local and keyboard-first",
                 egui::FontId::proportional(12.0),
                 theme.muted,
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             settings_hint(
                 ui,
                 theme,
@@ -2851,30 +2983,38 @@ impl KestrelApp {
         let mut changed = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "File search");
-            changed |= ui
-                .checkbox(
-                    &mut self.config.file_index_enabled,
-                    "Enable the background file index",
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Background file index",
+                "Search files and folders by name from the launcher.",
+                &mut self.config.file_index_enabled,
+            );
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Include hidden files",
+                "Also index dotfiles and hidden folders.",
+                &mut self.config.include_hidden_files,
+            );
+            changed |= settings_slider_row(ui, theme, "Maximum indexed entries", None, |ui| {
+                styled_slider(
+                    ui,
+                    theme,
+                    &mut self.config.file_index_max,
+                    10_000..=500_000,
+                    "file_index_max",
                 )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut self.config.include_hidden_files,
-                    "Include hidden files and folders",
+            });
+            changed |= settings_slider_row(ui, theme, "Maximum folder depth", None, |ui| {
+                styled_slider(
+                    ui,
+                    theme,
+                    &mut self.config.file_index_depth,
+                    2..=16,
+                    "file_index_depth",
                 )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.file_index_max, 10_000..=500_000)
-                        .text("Maximum indexed entries"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.file_index_depth, 2..=16)
-                        .text("Maximum folder depth"),
-                )
-                .changed();
+            });
             settings_hint(
                 ui,
                 theme,
@@ -2902,9 +3042,10 @@ impl KestrelApp {
             ui.add_space(6.0);
             if ui
                 .add(
-                    Button::new("Apply & reindex")
-                        .fill(theme.accent_soft)
-                        .stroke(Stroke::new(1.0_f32, theme.accent_border)),
+                    Button::new(RichText::new("Apply & reindex").color(theme.on_accent))
+                        .fill(theme.accent)
+                        .stroke(Stroke::new(1.0_f32, theme.accent_border))
+                        .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                 )
                 .clicked()
             {
@@ -2965,7 +3106,10 @@ impl KestrelApp {
             );
             ui.add_space(6.0);
             if ui
-                .add_enabled(!self.file_indexing, Button::new("Rebuild now"))
+                .add_enabled(
+                    !self.file_indexing,
+                    Button::new("Rebuild now").min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                )
                 .clicked()
             {
                 reindex = true;
@@ -2988,43 +3132,65 @@ impl KestrelApp {
         let mut clear_history = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Clipboard history");
-            enabled_changed |= ui
-                .checkbox(
-                    &mut self.config.clipboard_enabled,
-                    "Record copies while Kestrel is running",
+            enabled_changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Record copied text",
+                "Save text copies while Kestrel is running for quick recall.",
+                &mut self.config.clipboard_enabled,
+            );
+            changed |= settings_slider_row(ui, theme, "Maximum clips", None, |ui| {
+                styled_slider(
+                    ui,
+                    theme,
+                    &mut self.config.clipboard_limit,
+                    20..=1_000,
+                    "clipboard_limit",
                 )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.clipboard_limit, 20..=1_000)
-                        .text("Maximum clips"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.config.clipboard_retention_days, 0..=90)
-                        .text("Keep clips for days (0 = forever)"),
-                )
-                .changed();
+            });
+            changed |= settings_slider_row(
+                ui,
+                theme,
+                "Keep clips for days",
+                Some("0 keeps clips forever."),
+                |ui| {
+                    styled_slider(
+                        ui,
+                        theme,
+                        &mut self.config.clipboard_retention_days,
+                        0..=90,
+                        "clipboard_retention_days",
+                    )
+                },
+            );
             settings_hint(
                 ui,
                 theme,
                 "Clipboard recording is opt-in and off by default. Data stays on this device in clipboard.json; no images or binaries are stored.",
             );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "{} clips stored · enter `{}` in the launcher to browse",
-                    self.clipboard.items.len(),
-                    self.config.clipboard_keyword
-                ))
-                .font(egui::FontId::proportional(12.0))
-                .color(theme.muted),
-            );
-            ui.add_space(6.0);
-            if ui.button("Clear clipboard history").clicked() {
-                clear_history = true;
-            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} clips stored · enter `{}` in the launcher to browse",
+                        self.clipboard.items.len(),
+                        self.config.clipboard_keyword
+                    ))
+                    .font(egui::FontId::proportional(12.0))
+                    .color(theme.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new("Clear clipboard history")
+                                .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                        )
+                        .clicked()
+                    {
+                        clear_history = true;
+                    }
+                });
+            });
         });
         if enabled_changed {
             self.clipboard_enabled
@@ -3065,19 +3231,27 @@ impl KestrelApp {
                     .show(ui, |ui| {
                         let snippet = &mut self.config.snippets[index];
                         ui.horizontal(|ui| {
-                            ui.add(
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add_sized(
+                                [180.0, CONTROL_HEIGHT],
                                 TextEdit::singleline(&mut snippet.name)
                                     .id(Id::new(("snippet_name", index)))
-                                    .desired_width(180.0)
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
                                     .hint_text("Name"),
                             );
-                            ui.add(
+                            ui.add_sized(
+                                [130.0, CONTROL_HEIGHT],
                                 TextEdit::singleline(&mut snippet.keyword)
                                     .id(Id::new(("snippet_keyword", index)))
-                                    .desired_width(130.0)
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
                                     .hint_text("Keyword"),
                             );
-                            if ui.small_button("Remove").clicked() {
+                            if ui
+                                .add(Button::new("Remove").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                                .clicked()
+                            {
                                 remove_snippet = Some(index);
                             }
                         });
@@ -3092,7 +3266,10 @@ impl KestrelApp {
                             .changed();
                     });
             }
-            if ui.button("Add snippet").clicked() {
+            if ui
+                .add(Button::new("Add snippet").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                .clicked()
+            {
                 add_snippet = true;
             }
         });
@@ -3126,17 +3303,21 @@ impl KestrelApp {
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add(
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.add_sized(
+                    [400.0, CONTROL_HEIGHT],
                     TextEdit::singleline(&mut self.workflow_import_path)
                         .id(Id::new("workflow_import_path"))
-                        .desired_width(400.0)
+                        .margin(Margin::symmetric(10, 4))
+                        .vertical_align(Align::Center)
                         .hint_text("/path/to/MyWorkflow.alfredworkflow"),
                 );
                 if ui
                     .add(
-                        Button::new("Import")
-                            .fill(theme.accent_soft)
-                            .stroke(Stroke::new(1.0_f32, theme.accent_border)),
+                        Button::new(RichText::new("Import").color(theme.on_accent))
+                            .fill(theme.accent)
+                            .stroke(Stroke::new(1.0_f32, theme.accent_border))
+                            .min_size(Vec2::new(84.0, CONTROL_HEIGHT)),
                     )
                     .clicked()
                 {
@@ -3276,6 +3457,7 @@ impl KestrelApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
                         if ui.small_button("Open folder").clicked() {
                             reveal = Some(workflow_dir.clone());
                         }
@@ -3372,17 +3554,29 @@ impl KestrelApp {
                     });
             }
             ui.add_space(4.0);
-            if ui.small_button("Clear log").clicked() {
-                clear_logs = true;
-            }
-            if ui.small_button("Open workflow folder").clicked() {
-                if let Err(error) = open::open_path(&paths::workflows_dir()) {
-                    self.settings_message = Some(SettingsMessage {
-                        text: error,
-                        error: true,
-                    });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if ui
+                    .add(Button::new("Clear log").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .clicked()
+                {
+                    clear_logs = true;
                 }
-            }
+                if ui
+                    .add(
+                        Button::new("Open workflow folder")
+                            .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                    )
+                    .clicked()
+                {
+                    if let Err(error) = open::open_path(&paths::workflows_dir()) {
+                        self.settings_message = Some(SettingsMessage {
+                            text: error,
+                            error: true,
+                        });
+                    }
+                }
+            });
         });
         if clear_logs {
             self.workflow_logs.clear();
@@ -3553,19 +3747,25 @@ impl eframe::App for KestrelApp {
         }
         let show_requested = self.wake.take_show();
         let toggle_requested = self.wake.take_toggle();
-        let activation_token = if toggle_requested {
+        let tray_toggle_requested = self.wake.take_tray_toggle();
+        let settings_requested = self.wake.take_settings();
+        let activation_token = if toggle_requested || tray_toggle_requested {
             self.wake.take_toggle_token()
         } else {
             None
         };
-        if show_requested || toggle_requested {
+        if show_requested || toggle_requested || tray_toggle_requested {
             let (focused, minimized) = ctx.input(|input| {
                 let viewport = input.viewport();
                 (viewport.focused, viewport.minimized)
             });
-            let hide_for_toggle = toggle_requested
-                && !show_requested
-                && toggle_should_hide(self.hidden, focused, minimized);
+            let hide_for_toggle = if show_requested {
+                false
+            } else if tray_toggle_requested {
+                tray_toggle_should_hide(self.hidden, minimized)
+            } else {
+                toggle_requested && toggle_should_hide(self.hidden, focused, minimized)
+            };
             if hide_for_toggle {
                 self.hide_window(ctx);
             } else if self.hidden {
@@ -3584,6 +3784,16 @@ impl eframe::App for KestrelApp {
                         egui::UserAttentionType::Critical,
                     ));
                 }
+            }
+        }
+        if settings_requested {
+            if self.hidden {
+                self.show_window(ctx);
+            }
+            if self.in_settings {
+                self.raise_window(ctx);
+            } else {
+                self.open_settings(ctx, SettingsTab::General);
             }
         }
         self.poll_hotkey_status(ctx);
@@ -3655,6 +3865,8 @@ impl eframe::App for KestrelApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_all();
+        #[cfg(windows)]
+        crate::platform::tray::shutdown();
     }
 }
 
@@ -3666,9 +3878,10 @@ fn settings_card<R>(ui: &mut Ui, theme: &Theme, add_contents: impl FnOnce(&mut U
     Frame::NONE
         .fill(theme.surface)
         .stroke(Stroke::new(1.0_f32, theme.border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
-        .outer_margin(Margin::symmetric(0, 6))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(20, 18))
+        .outer_margin(Margin::symmetric(0, 8))
+        .shadow(theme.card_shadow)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui)
@@ -3690,6 +3903,274 @@ fn settings_hint(ui: &mut Ui, theme: &Theme, text: &str) {
             .font(egui::FontId::proportional(11.5))
             .color(theme.muted),
     );
+}
+
+fn settings_row_frame<R>(ui: &mut Ui, theme: &Theme, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::NONE
+        .fill(theme.surface_alt)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 11))
+        .outer_margin(Margin::symmetric(0, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+fn toggle_switch(ui: &mut Ui, theme: &Theme, value: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    let painter = ui.painter().clone();
+    let track_fill = if *value {
+        theme.accent
+    } else if response.hovered() {
+        theme.raised
+    } else {
+        theme.surface
+    };
+    let track_stroke = if *value {
+        theme.accent_border
+    } else if response.hovered() {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    painter.rect_filled(rect, CornerRadius::same(12), track_fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, track_stroke),
+        StrokeKind::Inside,
+    );
+    let knob_x = if *value {
+        rect.right() - 12.0
+    } else {
+        rect.left() + 12.0
+    };
+    painter.circle_filled(
+        Pos2::new(knob_x, rect.center().y),
+        8.0,
+        if *value { theme.on_accent } else { theme.muted },
+    );
+    response
+}
+
+fn settings_toggle_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    title: &str,
+    description: &str,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    settings_row_frame(ui, theme, |ui| {
+        ui.horizontal(|ui| {
+            let text_width = (ui.available_width() - 60.0).max(120.0);
+            ui.vertical(|ui| {
+                ui.set_width(text_width);
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::bold(13.0))
+                        .color(theme.text),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(description)
+                        .font(egui::FontId::proportional(11.5))
+                        .color(theme.muted),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle_switch(ui, theme, value).changed() {
+                    changed = true;
+                }
+            });
+        });
+    });
+    changed
+}
+
+fn settings_slider_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    title: &str,
+    description: Option<&str>,
+    add_slider: impl FnOnce(&mut Ui) -> egui::Response,
+) -> bool {
+    let mut changed = false;
+    settings_row_frame(ui, theme, |ui| {
+        ui.label(
+            RichText::new(title)
+                .font(theme::bold(13.0))
+                .color(theme.text),
+        );
+        if let Some(description) = description {
+            ui.add_space(1.0);
+            settings_hint(ui, theme, description);
+        }
+        ui.add_space(4.0);
+        changed = add_slider(ui).changed();
+    });
+    changed
+}
+
+trait SliderValue: Copy + PartialEq {
+    fn to_f32(self) -> f32;
+    fn from_f32(value: f32) -> Self;
+    fn text(self) -> String;
+}
+
+impl SliderValue for f32 {
+    fn to_f32(self) -> f32 {
+        self
+    }
+
+    fn from_f32(value: f32) -> Self {
+        value
+    }
+
+    fn text(self) -> String {
+        format!("{self:.2}")
+    }
+}
+
+impl SliderValue for usize {
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+
+    fn from_f32(value: f32) -> Self {
+        value.round().max(0.0) as Self
+    }
+
+    fn text(self) -> String {
+        format_count(self)
+    }
+}
+
+impl SliderValue for u32 {
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+
+    fn from_f32(value: f32) -> Self {
+        value.round().max(0.0) as Self
+    }
+
+    fn text(self) -> String {
+        self.to_string()
+    }
+}
+
+fn styled_slider<T: SliderValue>(
+    ui: &mut Ui,
+    theme: &Theme,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    id_source: &str,
+) -> egui::Response {
+    let min = range.start().to_f32();
+    let max = range.end().to_f32();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let mut response = ui.interact(
+        rect,
+        ui.make_persistent_id(("kestrel_slider", id_source)),
+        Sense::click_and_drag(),
+    );
+    let value_width = 76.0;
+    let knob_radius = 7.0;
+    let rail_left = rect.left() + knob_radius;
+    let rail_right = (rect.right() - value_width - 12.0 - knob_radius).max(rail_left + 20.0);
+    let rail_y = rect.center().y;
+    if response.is_pointer_button_down_on() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if pos.x <= rail_right + knob_radius + 4.0 && max > min {
+                let normalized = ((pos.x - rail_left) / (rail_right - rail_left)).clamp(0.0, 1.0);
+                let new_value = T::from_f32(min + normalized * (max - min));
+                if new_value != *value {
+                    *value = new_value;
+                    response.mark_changed();
+                }
+            }
+        }
+    }
+    let painter = ui.painter().clone();
+    let rail = Rect::from_min_max(
+        Pos2::new(rail_left, rail_y - 3.5),
+        Pos2::new(rail_right, rail_y + 3.5),
+    );
+    painter.rect_filled(
+        rail,
+        CornerRadius::same(4),
+        theme::mix(theme.surface_alt, theme.border_strong, 0.5),
+    );
+    let normalized = if max > min {
+        ((value.to_f32() - min) / (max - min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let knob_x = rail_left + (rail_right - rail_left) * normalized;
+    if knob_x > rail_left {
+        let filled = Rect::from_min_max(
+            Pos2::new(rail_left, rail_y - 3.5),
+            Pos2::new(knob_x.max(rail_left + 4.0), rail_y + 3.5),
+        );
+        painter.rect_filled(filled, CornerRadius::same(4), theme.accent);
+    }
+    let knob = Pos2::new(knob_x, rail_y);
+    let active = response.hovered() || response.is_pointer_button_down_on();
+    if active {
+        painter.circle_filled(knob, knob_radius + 4.5, theme.accent_soft);
+    }
+    painter.circle_filled(knob, knob_radius, theme.surface);
+    painter.circle_stroke(knob, knob_radius, Stroke::new(2.0_f32, theme.accent));
+    let value_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - value_width * 0.5, rail_y),
+        Vec2::new(value_width, 26.0),
+    );
+    painter.rect_filled(value_rect, CornerRadius::same(8), theme.surface);
+    painter.rect_stroke(
+        value_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, theme.border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        value_rect.center(),
+        Align2::CENTER_CENTER,
+        value.text(),
+        theme::bold(12.0),
+        theme.text,
+    );
+    response
+}
+
+fn settings_stat(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
+    Frame::NONE
+        .fill(theme.surface_alt)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_min_size(Vec2::new(108.0, 38.0));
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(value)
+                        .font(theme::bold(17.0))
+                        .color(theme.text),
+                );
+                ui.label(
+                    RichText::new(label)
+                        .font(egui::FontId::proportional(11.0))
+                        .color(theme.muted),
+                );
+            });
+        });
 }
 
 fn settings_banner(ui: &mut Ui, theme: &Theme, text: &str, error: bool) {
@@ -3846,7 +4327,7 @@ fn round_icon_corners(image: &mut image::RgbaImage, radius: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::toggle_should_hide;
+    use super::{toggle_should_hide, tray_toggle_should_hide};
 
     #[test]
     fn hotkey_and_tray_toggle_raise_before_hiding() {
@@ -3856,5 +4337,13 @@ mod tests {
         assert!(!toggle_should_hide(false, Some(false), None));
         assert!(!toggle_should_hide(false, Some(true), Some(true)));
         assert!(!toggle_should_hide(false, None, None));
+    }
+
+    #[test]
+    fn tray_toggle_hides_visible_windows_even_when_unfocused() {
+        assert!(tray_toggle_should_hide(false, Some(false)));
+        assert!(tray_toggle_should_hide(false, None));
+        assert!(!tray_toggle_should_hide(true, None));
+        assert!(!tray_toggle_should_hide(false, Some(true)));
     }
 }

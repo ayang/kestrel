@@ -8,5 +8,8 @@ pub mod portal_identity;
 pub mod system;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod tray;
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
+pub mod tray;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland_activation;

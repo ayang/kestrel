@@ -320,6 +320,23 @@ pub fn paint_search(painter: &Painter, center: Pos2, radius: f32, color: Color32
     );
 }
 
+/// Two sliders used as a compact settings affordance.
+pub fn paint_settings(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let stroke = Stroke::new((radius * 0.24).clamp(1.2, 1.8), color);
+    for (offset, knob) in [(-0.42, 0.38), (0.42, -0.34)] {
+        let y = center.y + radius * offset;
+        painter.line_segment(
+            [
+                Pos2::new(center.x - radius, y),
+                Pos2::new(center.x + radius, y),
+            ],
+            stroke,
+        );
+        let knob_pos = Pos2::new(center.x + radius * knob, y);
+        painter.circle_filled(knob_pos, radius * 0.24 + 0.7, color);
+    }
+}
+
 /// The Kestrel brand mark: a rounded accent tile with a dark `K`.
 pub fn paint_brand_mark(painter: &Painter, rect: Rect, theme: &Theme) {
     painter.rect_filled(rect, CornerRadius::same(12), theme.accent);
@@ -329,13 +346,12 @@ pub fn paint_brand_mark(painter: &Painter, rect: Rect, theme: &Theme) {
         Stroke::new(1.0_f32, theme::mix(theme.accent, Color32::WHITE, 0.25)),
         StrokeKind::Inside,
     );
-    let text_color = Color32::from_rgb(0x1B, 0x15, 0x0A);
     painter.text(
         rect.center() + Vec2::new(0.0, -0.5),
         Align2::CENTER_CENTER,
         "K",
         bold(rect.height() * 0.58),
-        text_color,
+        theme.on_accent,
     );
 }
 

@@ -487,28 +487,99 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
 
 #[cfg(windows)]
 fn scan_windows_applications() -> Vec<AppEntry> {
-    let mut roots = Vec::new();
+    let mut roots: Vec<(PathBuf, u8)> = Vec::new();
     if let Some(program_data) = std::env::var_os("ProgramData") {
-        roots.push(PathBuf::from(program_data).join("Microsoft/Windows/Start Menu/Programs"));
+        roots.push((
+            PathBuf::from(program_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+            5,
+        ));
     }
     if let Some(app_data) = std::env::var_os("APPDATA") {
-        roots.push(PathBuf::from(&app_data).join("Microsoft/Windows/Start Menu/Programs"));
-        roots.push(
+        roots.push((
             PathBuf::from(&app_data)
-                .join("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"),
-        );
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+            5,
+        ));
+        roots.push((
+            PathBuf::from(&app_data)
+                .join("Microsoft")
+                .join("Internet Explorer")
+                .join("Quick Launch")
+                .join("User Pinned")
+                .join("TaskBar"),
+            2,
+        ));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        roots.push(PathBuf::from(local).join("Microsoft/WindowsApps"));
+        roots.push((
+            PathBuf::from(local).join("Microsoft").join("WindowsApps"),
+            2,
+        ));
+    }
+    for key in ["USERPROFILE", "PUBLIC"] {
+        if let Some(base) = std::env::var_os(key) {
+            let desktop = PathBuf::from(base).join("Desktop");
+            if desktop.is_dir() {
+                roots.push((desktop, 2));
+            }
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let onedrive_desktop = PathBuf::from(profile).join("OneDrive").join("Desktop");
+        if onedrive_desktop.is_dir() {
+            roots.push((onedrive_desktop, 2));
+        }
     }
     let mut entries = Vec::new();
-    for root in roots {
-        derive_windows_entries(&root, 5, &mut entries);
+    for (root, depth) in roots {
+        derive_windows_entries(&root, depth, &mut entries);
     }
     // Many Start Menu entries are shortcuts with the same target/name. Keep the
     // first occurrence by lowercase name to avoid a noisy list.
     let mut seen = HashSet::new();
     entries.retain(|entry| seen.insert(entry.name_lower.clone()));
+    // Icon extraction is independent per shortcut and touches the shell; do it
+    // in parallel after deduplication so first-run startup stays quick.
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    if entries.len() > 1 && workers > 1 {
+        let chunk_size = entries.len().div_ceil(workers);
+        let chunks: Vec<&[AppEntry]> = entries.chunks(chunk_size).collect();
+        let icons: Vec<Vec<Option<PathBuf>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|entry| resolve_windows_icon(&entry.path))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(chunks.iter())
+                .map(|(handle, chunk)| handle.join().unwrap_or_else(|_| vec![None; chunk.len()]))
+                .collect()
+        });
+        for (entry, icon) in entries.iter_mut().zip(icons.into_iter().flatten()) {
+            entry.icon_path = icon;
+        }
+    } else {
+        for entry in &mut entries {
+            entry.icon_path = resolve_windows_icon(&entry.path);
+        }
+    }
     entries
 }
 
@@ -544,17 +615,242 @@ fn derive_windows_entries(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
             continue;
         }
         let name = stem.to_string();
+        let launch = Some(LaunchSpec {
+            program: path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            cwd: path.parent().map(Path::to_path_buf),
+        });
         out.push(AppEntry {
             id: format!("app:{}", path.display()),
             name_lower: name.to_ascii_lowercase(),
             search_lower: name.to_ascii_lowercase(),
             name,
             path,
-            launch: None,
+            launch,
             keywords: String::new(),
             icon_path: None,
         });
     }
+}
+
+#[cfg(windows)]
+fn windows_icon_cache_path(source: &Path) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in source.to_string_lossy().to_lowercase().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1_099_511_628_211);
+    }
+    crate::platform::paths::cache_dir()
+        .join("app-icons")
+        .join(format!("{hash:016x}.png"))
+}
+
+/// Extract the shell icon of a shortcut or executable into a cached PNG so the
+/// UI can show each application with its own icon.
+#[cfg(windows)]
+fn resolve_windows_icon(source: &Path) -> Option<PathBuf> {
+    let destination = windows_icon_cache_path(source);
+    if destination.is_file() {
+        return Some(destination);
+    }
+    let bytes = extract_windows_icon_png(source)?;
+    crate::util::atomic_write(&destination, &bytes).ok()?;
+    Some(destination)
+}
+
+#[cfg(windows)]
+fn extract_windows_icon_png(source: &Path) -> Option<Vec<u8>> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null;
+
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+    let wide: Vec<u16> = source
+        .to_string_lossy()
+        .replace('/', "\\")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Shell icon lookup resolves shortcuts through COM; initialise it if the
+    // calling thread has not done so already.
+    let com = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    let result = unsafe {
+        let mut info: SHFILEINFOW = zeroed();
+        let found = SHGetFileInfoW(
+            wide.as_ptr(),
+            0,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if found == 0 || info.hIcon.is_null() {
+            None
+        } else {
+            let png = icon_handle_to_png(info.hIcon);
+            DestroyIcon(info.hIcon);
+            png
+        }
+    };
+    if com >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+#[cfg(windows)]
+unsafe fn icon_handle_to_png(
+    hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    let mut info: ICONINFO = zeroed();
+    if GetIconInfo(hicon, &mut info) == 0 {
+        return None;
+    }
+    let result = (|| {
+        if info.hbmColor.is_null() {
+            return None;
+        }
+        let mut bitmap: BITMAP = zeroed();
+        if GetObjectW(
+            info.hbmColor,
+            size_of::<BITMAP>() as i32,
+            &mut bitmap as *mut BITMAP as *mut c_void,
+        ) == 0
+        {
+            return None;
+        }
+        let width = bitmap.bmWidth;
+        let height = bitmap.bmHeight;
+        if !(1..=512).contains(&width) || !(1..=512).contains(&height) {
+            return None;
+        }
+        let hdc = CreateCompatibleDC(null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let lines = GetDIBits(
+            hdc,
+            info.hbmColor,
+            0,
+            height as u32,
+            pixels.as_mut_ptr() as *mut c_void,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if lines == 0 {
+            DeleteDC(hdc);
+            return None;
+        }
+        let has_alpha = pixels.chunks_exact(4).any(|pixel| pixel[3] != 0);
+        let mask = if has_alpha {
+            None
+        } else {
+            read_icon_mask(hdc, info.hbmMask, width, height)
+        };
+        DeleteDC(hdc);
+        let mut rgba = vec![0u8; pixels.len()];
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let alpha = if has_alpha {
+                pixel[3]
+            } else if mask
+                .as_ref()
+                .and_then(|mask| mask.get(index))
+                .copied()
+                .unwrap_or(1)
+                == 0
+            {
+                255
+            } else {
+                0
+            };
+            rgba[index * 4] = pixel[2];
+            rgba[index * 4 + 1] = pixel[1];
+            rgba[index * 4 + 2] = pixel[0];
+            rgba[index * 4 + 3] = alpha;
+        }
+        let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+        Some(cursor.into_inner())
+    })();
+    if !info.hbmColor.is_null() {
+        DeleteObject(info.hbmColor);
+    }
+    if !info.hbmMask.is_null() {
+        DeleteObject(info.hbmMask);
+    }
+    result
+}
+
+/// Read a 1-bit icon mask. Mask bits set to 1 mark transparent pixels.
+#[cfg(windows)]
+unsafe fn read_icon_mask(
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    hbm_mask: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    width: i32,
+    height: i32,
+) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    if hbm_mask.is_null() {
+        return None;
+    }
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 1;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let stride = ((width as usize + 31) / 32) * 4;
+    let mut bits = vec![0u8; stride * height as usize];
+    let lines = GetDIBits(
+        hdc,
+        hbm_mask,
+        0,
+        height as u32,
+        bits.as_mut_ptr() as *mut c_void,
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    if lines == 0 {
+        return None;
+    }
+    let mut mask = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..height as usize {
+        let row = &bits[y * stride..(y + 1) * stride];
+        for x in 0..width as usize {
+            let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
+            mask.push(bit);
+        }
+    }
+    Some(mask)
 }
 
 #[cfg(test)]
@@ -590,5 +886,42 @@ mod tests {
         assert!(parse_desktop_entry(text, Path::new("/tmp/hidden.desktop")).is_none());
         let text = "[Desktop Entry]\nType=Link\nName=Link\nURL=https://example.com\n";
         assert!(parse_desktop_entry(text, Path::new("/tmp/link.desktop")).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_icon_extraction_produces_a_png() {
+        let system_root = std::env::var_os("SystemRoot")
+            .unwrap_or_else(|| std::ffi::OsString::from("C:\\Windows"));
+        let candidates = [
+            Path::new("System32").join("notepad.exe"),
+            Path::new("System32").join("cmd.exe"),
+            Path::new("explorer.exe").to_path_buf(),
+        ];
+        let source = candidates
+            .into_iter()
+            .map(|relative| PathBuf::from(&system_root).join(relative))
+            .find(|path| path.is_file())
+            .expect("a system executable should exist");
+        let png = extract_windows_icon_png(&source).expect("icon extraction should succeed");
+        let image = image::load_from_memory(&png)
+            .expect("extracted bytes should be a valid image")
+            .to_rgba8();
+        assert!(image.width() >= 16 && image.height() >= 16);
+        assert!(
+            image.pixels().any(|pixel| pixel[3] != 0),
+            "the icon should contain visible pixels"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_icon_cache_key_is_deterministic_and_case_insensitive() {
+        let lower = windows_icon_cache_path(Path::new("C:\\ProgramData\\Demo.lnk"));
+        let upper = windows_icon_cache_path(Path::new("c:\\programdata\\demo.LNK"));
+        let other = windows_icon_cache_path(Path::new("C:\\ProgramData\\Other.lnk"));
+        assert_eq!(lower, upper);
+        assert_ne!(lower, other);
+        assert!(lower.ends_with("app-icons") || lower.parent().unwrap().ends_with("app-icons"));
     }
 }
