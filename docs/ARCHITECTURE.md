@@ -4,7 +4,7 @@
 
 ```text
 main.rs
-  ├─ cli::run(args)           无 GUI 命令（search/import/workflow/doctor）
+  ├─ cli::run(args)           无 GUI 命令（search/list-presets/install-preset/run-extension/doctor）
   ├─ ipc::send(Show)          已有实例？通知后退出
   └─ eframe::run_native       KestrelApp
 
@@ -12,7 +12,7 @@ KestrelApp（主线程，egui 事件循环）
   ├─ 输入/键盘处理            Enter、Tab、方向键、快捷键
   ├─ Theme + fonts + icons     每帧生成主题令牌并绘制
   ├─ search::core_search       应用/文件/计算器/网页/剪贴板/片段
-  ├─ workflows::engine         运行在后台线程的 Script Filter 和动作链
+  ├─ extensions::engine        扩展命令、声明式动作和 JavaScript 脚本
   ├─ fileindex                 后台线程构建并缓存
   ├─ clipboard monitor         后台线程，仅在启用时读取
   ├─ global-hotkey 回调        设置原子标志并请求重绘
@@ -20,7 +20,7 @@ KestrelApp（主线程，egui 事件循环）
   └─ loopback IPC listener      Show / Quit / Reload
 ```
 
-搜索、文件索引、工作流和平台适配都在库 crate 中，不依赖 egui；`app.rs` 只负责编排与绘制。因此可以单独测试引擎，也便于替换 GUI 层。
+搜索、文件索引、扩展和平台适配都在库 crate 中，不依赖 egui；`app.rs` 只负责编排与绘制。因此可以单独测试引擎，也便于替换 GUI 层。
 
 ## 线程与数据流
 
@@ -46,18 +46,19 @@ KestrelApp（主线程，egui 事件循环）
 
 普通结果使用模糊匹配分数并加使用频率/最近使用加成。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。没有结果且启用回退时，会生成网页搜索条目。
 
-### 工作流
+### 扩展
 
-1. 每次查询变化，`WorkflowManager::match_trigger` 找出最长匹配关键字。
-2. 目标为 Script Filter 时：
-   - 检查 `argument` 规则；
-   - `filter_results=true`：脚本只运行一次，之后本地模糊过滤；
-   - `filter_results=false`：每次输入（按 `queue_delay_ms` 和 `queue_delay_ms` 上限）经由 worker 运行；使用递增的 `request_id` 丢弃过期结果；
-   - 至少每 70ms 请求一帧以推进 spinner，结果返回时立即重绘。
-3. 选中结果后，动作链也在 worker 线程执行；UI 线程收到 `ChainOutcome` 后只负责打开 URL/路径、写剪贴板和显示通知。
-4. 子进程的 stdout/stderr 由独立读取线程收集并限制长度：stdout 1 MiB、stderr 256 KiB。超时后杀子进程并等待；默认超时 5 秒，可配置。
+1. `ExtensionManager` 从 `data/extensions/<slug>/extension.json` 加载扩展，校验命令、关键字、权限和脚本入口，并维护 `extensions-state.json` 中的启用状态。
+2. 每次查询变化时，`ExtensionManager::match_query` 找出最长匹配关键字：
+   - 直接命令关键字返回一个可执行项；
+   - 扩展级关键字在多命令扩展中返回命令菜单项。
+3. 选择命令后：
+   - 声明式命令在本地按顺序校验权限并生成 `Effect`（复制、打开 URL/路径、启动应用、通知）；
+   - JavaScript 命令在 `kestrel-extension` worker 线程中用内嵌 QuickJS 执行 `main.js` 的 handler，通过 `kestrel.*` 或返回的 `actions` 产生动作，再统一做权限校验；
+   - UI 收到 `RunOutcome` 后应用效果并写入活动日志。
+4. `launch_app` 按应用名称解析已扫描应用，或用 `program` + `args` 直接启动可执行文件；不经过 shell，不拼接命令字符串。
 
-关键状态机位于 `app.rs` 的 `results_for_workflow` / `poll_workflow_events`。UI 永远不会等待脚本完成；也从不把脚本输出直接拼进 shell 命令（除非工作流作者显式选择 `placeholder` 并用 shell 解释器，这时应用 Alfred 位掩码转义）。
+关键状态机位于 `app.rs` 的 `start_extension_command` / `poll_extension_events` / `apply_extension_outcome`。UI 不等待后台脚本完成；扩展脚本只能通过受限的 `kestrel` API 产生动作，最终权限检查由 Rust 侧执行。
 
 ### 剪贴板
 
@@ -81,7 +82,7 @@ KestrelApp（主线程，egui 事件循环）
 
 ### 任务栏窗口与图标
 
-- 主窗口设置 `with_taskbar(true)`，并通过 `ViewportBuilder::with_icon` 与首帧 `ViewportCommand::Icon` 安装 `icons::app_icon()`。图标是 256×256 的 RGBA 位图：圆角琥珀色方块 + 深色几何 K，带 4×4 超采样边缘；不依赖字体或 Alfred 资源。
+- 主窗口设置 `with_taskbar(true)`，并通过 `ViewportBuilder::with_icon` 与首帧 `ViewportCommand::Icon` 安装 `icons::app_icon()`。图标是 256×256 的 RGBA 位图：圆角琥珀色方块 + 深色几何 K，带 4×4 超采样边缘；不依赖字体或外部资源。
 - 启动器隐藏时不再调用 `Visible(false)`，而是发送 `Minimized(true)` 并清空查询/结果。窗口保持存活，任务栏/Dock 按钮与图标仍在；`show_window` 发送 `Minimized(false)`、重新居中、`Focus`。Wayland 上 `Minimized(false)` 是 winit 的 no-op，portal 唤起会依靠 activation token 完成恢复/提升。
 - 从任务栏恢复时，窗口获得焦点而不会经过 Kestrel 的 `--show` 路径。`update` 在隐藏状态下观察焦点从失去到恢复（或指针/键盘事件出现在仍可见的窗口上），然后调用同一套 `show_window` 重置逻辑。处于最小化状态时直接返回，不重绘，避免后台占用。
 - Linux 启动 `platform/tray.rs` 常驻托盘服务，窗口最小化后托盘图标仍在；通过 `ksni` 提供 StatusNotifierItem 图标和显示/隐藏/退出菜单。macOS 菜单栏和 Windows 托盘的独立常驻图标尚未实现；当前任务栏图标属于应用窗口本身。
@@ -94,11 +95,11 @@ KestrelApp（主线程，egui 事件循环）
 3. **缓存就绪**：文件索引缓存让首次搜索不需要等全量扫描；扫描在后台刷新。
 4. **O(mn) 模糊匹配**：每个查询-候选对使用一次滑窗动态规划；ASCII 路径避免分配和字符解码。文件候选预先保存小写版本，路径只按相对路径匹配，避免主目录公共前缀造成噪声。
 5. **最多两个字段**：文件搜索对名称与相对路径最多两次匹配，任何一次命中即可；应用搜索只对名称和“名称+关键字”做匹配。
-6. **有界资源**：索引条目、工作流 stdout/stderr、日志、结果数、超时、历史条数都有上限；不会无限增长。
-7. **脚本只运行需要的次数**：`filter_results=true` 是插件作者可选的“运行一次、本地过滤”，显著降低每键启动进程的成本；`queue_delay_ms` 可降低慢接口请求频率。
+6. **有界资源**：索引条目、扩展日志、结果数、超时、历史条数都有上限；不会无限增长。
+7. **脚本只在选择命令后运行**：扩展脚本由内嵌 QuickJS 在 worker 线程中执行，不随每次按键启动子进程。
 8. **轻量渲染**：图标是用 egui Shape 绘制的几个几何形状；没有大位图/模糊/阴影纹理开销。真实应用图标按需解码为 64×64 纹理并缓存。
 
-当前在虚拟 X11 会话中的调试二进制实测：2 万条文件索引下普通查询（含“chrome”匹配、应用扫描）约 25ms；这些数字包含调试构建开销，release 模式会显著更低。性能瓶颈通常是磁盘上的首次索引构建和工作流脚本本身，而不是 UI。
+当前在虚拟 X11 会话中的调试二进制实测：2 万条文件索引下普通查询（含“chrome”匹配、应用扫描）约 25ms；这些数字包含调试构建开销，release 模式会显著更低。性能瓶颈通常是磁盘上的首次索引构建和扩展脚本本身，而不是 UI。
 
 ## 视觉设计
 
@@ -118,14 +119,14 @@ KestrelApp（主线程，egui 事件循环）
 
 ## 错误处理
 
-- 应用层操作失败（打开、剪贴板、热键注册、导入、保存）都转换为 toast 或设置页消息，不 panic。
-- 工作流错误会生成可点击的 “Workflow failed” 结果（打开 Workflows 设置页查看日志）；后台 worker 启动失败也会回落为 UI 错误。
+- 应用层操作失败（打开、剪贴板、热键注册、扩展安装、保存）都转换为 toast 或设置页消息，不 panic。
+- 扩展命令错误会显示 toast 并写入设置 › Extensions 的活动日志；后台 worker 启动失败也会回落为 UI 错误。
 - 索引线程/剪贴板线程失败会重试或显示错误；IPC 端口冲突不影响主功能。
 - 配置损坏时回退默认值并打印到 stderr；配置保存使用临时文件 + rename。
 
 ## 测试策略
 
-- 纯逻辑在 `#[cfg(test)]` 中单测；`.alfredworkflow` 导入使用我们原创的测试夹具。
-- `tests/examples.rs` 端到端运行示例 Script Filter 与复制动作；缺少 Python 时跳过执行部分。
+- 纯逻辑在 `#[cfg(test)]` 中单测，覆盖扩展清单校验、多命令匹配、预设动作和内嵌 JavaScript 处理器。
+- `tests/examples.rs` 端到端运行扩展示例和内置预设，验证声明式动作、QuickJS 脚本与权限校验。
 - `tests/portal_probe.rs` 是需显式 `--ignored` 运行的 Wayland portal 探针；在没有真实桌面确认流程的环境里，可用 `tests/fixtures/mock_global_shortcuts.py` 这个本地 D-Bus mock portal 验证 host app 注册、CreateSession/BindShortcuts/Activated、activation token 以及第二次绑定。该测试在非 Linux 平台编译为空。
 - GUI 在 Linux Xvfb 下用 XTest 进行人工驱动的冒烟验证（键入、Enter、Esc、IPC、设置导航、明暗主题切换、复制到剪贴板后检查历史）。该验证脚本不属于产品代码。

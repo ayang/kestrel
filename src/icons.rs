@@ -19,7 +19,7 @@ fn kind_hex(kind: ItemKind) -> u32 {
         ItemKind::WebSearch => 0xBD9BFF,
         ItemKind::Clipboard => 0xFF8FA3,
         ItemKind::Snippet => 0xC5E86C,
-        ItemKind::Workflow => 0xF6B45A,
+        ItemKind::Extension => 0xF6B45A,
         ItemKind::Command => 0x9BA6BC,
         ItemKind::Setting => 0x9BA6BC,
         ItemKind::History => 0x7DA8FF,
@@ -29,7 +29,7 @@ fn kind_hex(kind: ItemKind) -> u32 {
 }
 
 fn kind_base_color(kind: ItemKind, theme: &Theme) -> Color32 {
-    if kind == ItemKind::Application || kind == ItemKind::Workflow {
+    if kind == ItemKind::Application || kind == ItemKind::Extension {
         theme.accent
     } else {
         theme::rgba(kind_hex(kind), 1.0)
@@ -207,7 +207,7 @@ fn paint_glyph(
                 ink,
             );
         }
-        ItemKind::Workflow => {
+        ItemKind::Extension => {
             let outer = radius * 1.08;
             let inner = radius * 0.34;
             let points = vec![
@@ -439,7 +439,7 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], amount: f32) -> [u8; 3] {
 
 /// Build the application/window icon as an anti-aliased RGBA bitmap. The mark
 /// is an original amber rounded square with a dark geometric "K"; it does not
-/// depend on a font renderer or on Alfred assets.
+/// depend on a font renderer or on external assets.
 pub fn app_icon() -> IconData {
     app_icon_sized(256)
 }

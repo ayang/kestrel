@@ -1,110 +1,110 @@
-//! End-to-end checks for the example plugins shipped with Kestrel.
+//! Checks for the example extension and built-in presets.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use kestrel::platform::open::command_exists;
-use kestrel::workflows::engine::{run_action_chain, run_script_filter, Effect};
-use kestrel::workflows::importer::import_alfred_workflow;
-use kestrel::workflows::load_manifest_from_dir;
+use kestrel::extensions::engine::{run_command, Effect};
+use kestrel::extensions::presets::{builtin_presets, find_preset};
+use kestrel::extensions::Extension;
 
-fn examples_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples")
+fn example_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/extensions/text-tools")
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "kestrel-example-{tag}-{}-{nanos}",
-        std::process::id()
+fn load_text_tools() -> Extension {
+    let dir = example_dir();
+    let text = std::fs::read_to_string(dir.join("extension.json")).unwrap();
+    let mut extension: Extension = serde_json::from_str(&text).unwrap();
+    extension.dir = dir;
+    let messages = extension.validate();
+    assert!(messages.is_empty(), "{messages:?}");
+    extension
+}
+
+#[test]
+fn example_extension_has_multiple_script_commands() {
+    let extension = load_text_tools();
+    assert_eq!(extension.commands.len(), 2);
+    assert_eq!(extension.commands[0].handler.as_deref(), Some("upper"));
+    assert_eq!(extension.commands[1].handler.as_deref(), Some("reverse"));
+}
+
+#[test]
+fn presets_cover_ai_sites_and_local_agents() {
+    let ids: Vec<&str> = builtin_presets().iter().map(|preset| preset.id).collect();
+    assert!(ids.contains(&"ai.deepseek"));
+    assert!(ids.contains(&"ai.chatgpt"));
+    assert!(ids.contains(&"ai.doubao"));
+    assert!(ids.contains(&"ai.qwen"));
+    assert!(ids.contains(&"agent.workbuddy"));
+    assert!(ids.contains(&"agent.deepseek-harness"));
+    assert_eq!(
+        find_preset("dsh").unwrap().app_name(),
+        Some("DeepSeek Harness")
+    );
+}
+
+#[test]
+fn builtin_preset_actions_are_declarative_and_validated() {
+    let extension = find_preset("deepseek").unwrap().manifest();
+    let command = extension.command("open").unwrap();
+    let outcome = run_command(&extension, command, "hello world", "ds");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        outcome.effects,
+        vec![
+            Effect::Copy("hello world".into()),
+            Effect::OpenUrl("https://chat.deepseek.com/".into())
+        ]
+    );
+    let outcome = run_command(&extension, command, "", "ds");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        outcome.effects,
+        vec![Effect::OpenUrl("https://chat.deepseek.com/".into())]
+    );
+
+    let workbuddy = find_preset("workbuddy").unwrap().manifest();
+    let outcome = run_command(
+        &workbuddy,
+        workbuddy.command("open").unwrap(),
+        "hello",
+        "workbuddy",
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.effects.len(), 2);
+    assert!(matches!(
+        outcome.effects[1],
+        Effect::LaunchApp { ref app, .. } if app.as_deref() == Some("WorkBuddy AI")
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
-fn native_example_is_valid_and_filters_locally() {
-    let dir = examples_dir().join("workflows/hello");
-    let mut workflow = load_manifest_from_dir(&dir).unwrap();
-    assert!(
-        workflow.warnings.is_empty(),
-        "example workflow should be valid: {:?}",
-        workflow.warnings
-    );
-    let (trigger, rest) = workflow.match_trigger("hello ke").unwrap();
-    assert_eq!(trigger.keyword, "hello");
-    assert_eq!(rest, "ke");
-    if !command_exists("python3") {
-        return;
-    }
-    workflow.dir = dir;
-    let outcome = run_script_filter(&workflow, "filter", "", &BTreeMap::new());
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    assert_eq!(outcome.items.len(), 5);
-    let matches = kestrel::search::filter_workflow_items(&outcome.items, "kestrel");
-    assert_eq!(
-        matches.len(),
-        1,
-        "local filtering should narrow to one item"
-    );
-    let arg = matches[0].1.args();
-    assert_eq!(arg, vec!["Hello from Kestrel!"]);
-    let chain = run_action_chain(&workflow, "copy", &arg, &BTreeMap::new());
-    assert!(chain.errors.is_empty(), "{:?}", chain.errors);
-    assert_eq!(
-        chain.effects,
-        vec![Effect::Copy("Hello from Kestrel!".into())]
-    );
-}
+fn example_javascript_commands_run_with_permissions() {
+    let extension = load_text_tools();
+    let upper = extension.command("upper").unwrap();
+    let outcome = run_command(&extension, upper, "hello", "text upper");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.effects[0], Effect::Copy("HELLO".into()));
+    assert!(matches!(
+        outcome.effects[1],
+        Effect::Notify { ref title, .. } if title == "Text Tools"
+    ));
 
-#[test]
-fn alfred_sample_imports_and_runs_its_script_filter() {
-    let root = temp_dir("alfred");
-    let archive = examples_dir().join("AlfredCompatSample.alfredworkflow");
-    let report = import_alfred_workflow(&archive, &root).unwrap();
-    assert_eq!(report.workflow.id, "dev.kestrel.alfred-compat-sample");
+    let reverse = extension.command("reverse").unwrap();
+    let outcome = run_command(&extension, reverse, "abc", "text reverse");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.effects, vec![Effect::Copy("cba".into())]);
+
+    let mut unnamed = extension.clone();
+    unnamed.permissions.clear();
+    let outcome = run_command(&unnamed, upper, "hello", "text upper");
     assert!(
-        report
-            .workflow
-            .triggers
+        outcome
+            .errors
             .iter()
-            .any(|trigger| trigger.keyword == "fruit"),
-        "keyword trigger should be translated"
+            .any(|error| error.contains("clipboard.write")),
+        "{:?}",
+        outcome.errors
     );
-    assert_eq!(
-        report
-            .workflow
-            .connections
-            .get("FILTER")
-            .cloned()
-            .unwrap_or_default(),
-        vec!["COPY".to_string()]
-    );
-    assert!(report.unsupported.is_empty(), "{:?}", report.unsupported);
-
-    // The generated workflow store must be reloadable by the manager.
-    let workflow = report.workflow.clone();
-    let manifest = load_manifest_from_dir(&report.directory).unwrap();
-    assert_eq!(manifest.id, workflow.id);
-
-    if !command_exists("python3") {
-        let _ = std::fs::remove_dir_all(&root);
-        return;
-    }
-    let outcome = run_script_filter(&workflow, "FILTER", "ap", &BTreeMap::new());
-    if outcome.error.is_some() && !command_exists("sh") && !command_exists("bash") {
-        let _ = std::fs::remove_dir_all(&root);
-        return;
-    }
-    assert!(outcome.error.is_none(), "{:?}", outcome.error);
-    let titles: Vec<String> = outcome.items.iter().map(|item| item.title_text()).collect();
-    assert_eq!(titles, vec!["Apple", "Apricot"]);
-
-    let chain = run_action_chain(&workflow, "COPY", &["Apple".to_string()], &BTreeMap::new());
-    assert_eq!(chain.effects, vec![Effect::Copy("Apple".into())]);
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(outcome.effects.is_empty());
 }

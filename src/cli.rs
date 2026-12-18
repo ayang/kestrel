@@ -6,15 +6,15 @@ use std::time::UNIX_EPOCH;
 use serde_json::json;
 
 use crate::config::Config;
+use crate::extensions::engine::{self, Effect};
+use crate::extensions::presets::{self, PresetTarget};
+use crate::extensions::ExtensionManager;
 use crate::fileindex::FileIndex;
-use crate::platform::{apps, hotkey, open, paths};
+use crate::platform::apps::{self, AppEntry};
+use crate::platform::{hotkey, open, paths};
 use crate::search::core_search;
 use crate::usage::UsageStore;
 use crate::util::human_bytes;
-use crate::workflows::engine::{run_action_chain, run_script_filter};
-use crate::workflows::importer::import_alfred_workflow;
-use crate::workflows::model::Object;
-use crate::workflows::WorkflowManager;
 
 pub const HELP: &str = r#"Kestrel — a fast, local-first launcher
 
@@ -26,12 +26,14 @@ GUI:
     (no arguments), --show     Show the launcher (starts it if needed)
 
 COMMANDS:
-    search <query>             Search apps, files and web actions in the terminal
-    import <file>              Import an .alfredworkflow package
-    import-native <file>       Import a Kestrel workflow.json from a directory
-    list-workflows             List installed workflows and their state
-    remove-workflow <id>       Remove an installed workflow
-    run-workflow <id> [query]  Run a Script Filter or action chain and print the result
+    search <query>             Search apps, files, extensions and web actions in the terminal
+    list-presets               List built-in preset extensions
+    install-preset <preset>    Install a built-in preset extension and enable it
+    install-extension <dir>    Install an extension directory (disabled unless --enabled)
+    list-extensions            List installed extensions and their state
+    remove-extension <id>      Remove an installed extension
+    run-extension <id> [command] [query] [--dry-run]
+                               Run an extension command and print the result
     doctor                     Print paths, indexes and environment diagnostics
 
 OPTIONS:
@@ -39,8 +41,9 @@ OPTIONS:
     -h, --help                 Print this help
 
 EXAMPLES:
-    kestrel import ~/Downloads/Example.alfredworkflow
-    kestrel run-workflow com.example.flow "hello world"
+    kestrel install-preset deepseek
+    kestrel install-extension examples/extensions/text-tools --enabled
+    kestrel run-extension ai.deepseek open "hello world" --dry-run
     kestrel search "budget"
 "#;
 
@@ -61,11 +64,12 @@ pub fn run(args: &[String]) -> Option<i32> {
             Some(0)
         }
         "search" => Some(cmd_search(&args[1..])),
-        "import" => Some(cmd_import(&args[1..])),
-        "import-native" => Some(cmd_import_native(&args[1..])),
-        "list-workflows" => Some(cmd_list_workflows()),
-        "remove-workflow" => Some(cmd_remove_workflow(&args[1..])),
-        "run-workflow" => Some(cmd_run_workflow(&args[1..])),
+        "list-presets" => Some(cmd_list_presets()),
+        "install-preset" => Some(cmd_install_preset(&args[1..])),
+        "install-extension" => Some(cmd_install_extension(&args[1..])),
+        "list-extensions" => Some(cmd_list_extensions()),
+        "remove-extension" => Some(cmd_remove_extension(&args[1..])),
+        "run-extension" => Some(cmd_run_extension(&args[1..])),
         "doctor" => Some(cmd_doctor()),
         other => {
             eprintln!("kestrel: unknown command `{other}`\n");
@@ -82,15 +86,19 @@ fn cmd_search(args: &[String]) -> i32 {
     let usage = UsageStore::load();
     let clipboard = crate::platform::clipboard::ClipboardHistory::load();
     let files = FileIndex::load_cache().unwrap_or_default();
-    let result = core_search(
-        &query,
-        &config,
-        &apps,
-        &files,
-        &usage,
-        &clipboard,
-        &config.snippets,
-    );
+    let extensions = ExtensionManager::load();
+    let result = crate::search::extension_search(&query, &extensions, config.max_results)
+        .unwrap_or_else(|| {
+            core_search(
+                &query,
+                &config,
+                &apps,
+                &files,
+                &usage,
+                &clipboard,
+                &config.snippets,
+            )
+        });
     println!("{}", result.section);
     for (index, item) in result.items.iter().enumerate() {
         let badge = item.badge.as_deref().unwrap_or("");
@@ -113,180 +121,152 @@ fn cmd_search(args: &[String]) -> i32 {
     0
 }
 
-fn cmd_import(args: &[String]) -> i32 {
-    let Some(file) = args.first() else {
-        eprintln!("usage: kestrel import <file.alfredworkflow>");
+fn cmd_list_presets() -> i32 {
+    let manager = ExtensionManager::load();
+    println!("Built-in extension presets:");
+    for preset in presets::builtin_presets() {
+        let installed = manager.by_id(preset.id).is_some();
+        let target = match preset.target {
+            PresetTarget::Url(url) => format!("url {url}"),
+            PresetTarget::App(app) => format!("app {app}"),
+        };
+        println!(
+            "  {:<24} {:<18} keywords: {:<18} {}{}",
+            preset.id,
+            preset.name,
+            preset.keywords.join(", "),
+            target,
+            if installed { "  [installed]" } else { "" }
+        );
+    }
+    0
+}
+
+fn cmd_install_preset(args: &[String]) -> i32 {
+    let Some(query) = args.first() else {
+        eprintln!("usage: kestrel install-preset <preset-id|name|keyword>");
         return 2;
     };
+    let Some(preset) = presets::find_preset(query) else {
+        eprintln!("kestrel: no preset matches `{query}` (try `kestrel list-presets`)");
+        return 1;
+    };
     let _ = paths::ensure_app_dirs();
-    let path = PathBuf::from(file);
-    match import_alfred_workflow(&path, &paths::workflows_dir()) {
-        Ok(report) => {
-            println!("Imported `{}`", report.workflow.name);
-            println!("  id:       {}", report.workflow.id);
-            println!("  version:  {}", report.workflow.version);
-            println!("  location: {}", report.directory.display());
-            println!("  files:    {}", report.files);
-            println!("  triggers: {}", report.workflow.triggers.len());
-            for trigger in &report.workflow.triggers {
-                println!("    - {} → {}", trigger.keyword, trigger.target);
-            }
-            if let Some(manager) = apply_disabled_flag(&report) {
-                eprintln!("warning: could not persist workflow state: {manager}");
-            }
-            for warning in &report.warnings {
-                println!("  note: {warning}");
-            }
-            for unsupported in &report.unsupported {
-                println!("  skipped: {unsupported}");
-            }
+    let mut manager = ExtensionManager::load();
+    match manager.install_manifest(preset.manifest(), true) {
+        Ok(target) => {
+            println!(
+                "Installed preset `{}` ({}) into {}",
+                preset.name,
+                preset.id,
+                target.display()
+            );
             0
         }
         Err(error) => {
-            eprintln!("kestrel: import failed: {error}");
+            eprintln!("kestrel: install failed: {error}");
             1
         }
     }
 }
 
-fn cmd_import_native(args: &[String]) -> i32 {
-    let Some(source) = args.first() else {
-        eprintln!("usage: kestrel import-native <directory containing workflow.json>");
+fn cmd_install_extension(args: &[String]) -> i32 {
+    let mut enabled = false;
+    let mut source: Option<&String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--enabled" => enabled = true,
+            _ if source.is_none() => source = Some(arg),
+            _ => {}
+        }
+    }
+    let Some(source) = source else {
+        eprintln!("usage: kestrel install-extension <directory> [--enabled]");
         return 2;
     };
-    let source = PathBuf::from(source);
-    let manifest = if source.is_dir() {
-        source.join("workflow.json")
-    } else {
-        source.clone()
-    };
-    let text = match std::fs::read_to_string(&manifest) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("kestrel: cannot read {}: {error}", manifest.display());
-            return 1;
-        }
-    };
-    let mut workflow: crate::workflows::model::Workflow = match serde_json::from_str(&text) {
-        Ok(workflow) => workflow,
-        Err(error) => {
-            eprintln!("kestrel: invalid workflow.json: {error}");
-            return 1;
-        }
-    };
-    if workflow.id.trim().is_empty() {
-        workflow.id = crate::util::slugify(&workflow.name);
-    }
-    let messages = workflow.validate();
-    if !messages.is_empty() {
-        eprintln!(
-            "kestrel: workflow validation found problems:\n  {}",
-            messages.join("\n  ")
-        );
-        return 1;
-    }
     let _ = paths::ensure_app_dirs();
-    let target = paths::workflows_dir().join(crate::util::slugify(&workflow.id));
-    if target.exists() {
-        if let Err(error) = std::fs::remove_dir_all(&target) {
-            eprintln!("kestrel: could not replace {}: {error}", target.display());
-            return 1;
+    let mut manager = ExtensionManager::load();
+    match manager.install_directory(&PathBuf::from(source), enabled) {
+        Ok(target) => {
+            println!(
+                "Installed extension into {} ({})",
+                target.display(),
+                if enabled { "enabled" } else { "disabled" }
+            );
+            0
         }
-    }
-    let source_dir = if source.is_dir() {
-        source
-    } else {
-        source.parent().unwrap_or(&source).to_path_buf()
-    };
-    if let Err(error) = copy_dir_contents(&source_dir, &target) {
-        eprintln!("kestrel: could not copy workflow files: {error}");
-        return 1;
-    }
-    workflow.dir = target.clone();
-    let bytes = match serde_json::to_vec_pretty(&workflow) {
-        Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("kestrel: could not serialize workflow: {error}");
-            return 1;
-        }
-    };
-    if let Err(error) = crate::util::atomic_write(&target.join("workflow.json"), &bytes) {
-        eprintln!("kestrel: could not write manifest: {error}");
-        return 1;
-    }
-    println!("Imported `{}` into {}", workflow.name, target.display());
-    0
-}
-
-fn copy_dir_contents(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let path = entry.path();
-        let destination = to.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_contents(&path, &destination)?;
-        } else if path.is_file() && entry.file_name() != "workflow.json" {
-            std::fs::copy(&path, &destination)?;
+            eprintln!("kestrel: install failed: {error}");
+            1
         }
     }
-    Ok(())
 }
 
-fn apply_disabled_flag(report: &crate::workflows::importer::ImportReport) -> Option<String> {
-    if !report.disabled {
-        return None;
-    }
-    let mut manager = WorkflowManager::load();
-    manager
-        .set_enabled(&report.workflow.id, false)
-        .err()
-        .map(|error| error.to_string())
-}
-
-fn cmd_list_workflows() -> i32 {
-    let manager = WorkflowManager::load();
-    if manager.workflows.is_empty() {
+fn cmd_list_extensions() -> i32 {
+    let manager = ExtensionManager::load();
+    if manager.extensions.is_empty() {
         println!(
-            "No workflows installed in {}",
-            paths::workflows_dir().display()
+            "No extensions installed in {}",
+            paths::extensions_dir().display()
         );
     }
-    for workflow in &manager.workflows {
+    for extension in &manager.extensions {
         println!(
             "{} {} {}",
-            if manager.is_enabled(&workflow.id) {
+            if manager.is_enabled(&extension.id) {
                 "[on ]"
             } else {
                 "[off]"
             },
-            workflow.id,
-            workflow.name
+            extension.id,
+            extension.name
         );
         println!(
-            "      version {} · {} trigger{} · {}",
-            workflow.version,
-            workflow.triggers.len(),
-            if workflow.triggers.len() == 1 {
+            "      version {} · {} command{} · permissions: {} · {}",
+            extension.version,
+            extension.commands.len(),
+            if extension.commands.len() == 1 {
                 ""
             } else {
                 "s"
             },
-            workflow.dir.display()
+            if extension.permissions.is_empty() {
+                "none".to_string()
+            } else {
+                extension.permissions.join(", ")
+            },
+            extension.dir.display()
         );
-        for trigger in &workflow.triggers {
+        for command in &extension.commands {
+            let keywords = extension.command_keywords(command);
+            let kind = if let Some(handler) = &command.handler {
+                format!("handler:{handler}")
+            } else {
+                command
+                    .actions
+                    .iter()
+                    .map(|action| action.kind_label())
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            };
             println!(
-                "      keyword `{}`{} → {}",
-                trigger.keyword,
-                if trigger.with_space {
-                    " (with space)"
+                "      command {} · {} · keywords: {} · input: {} · {}",
+                command.id,
+                command.name,
+                if keywords.is_empty() {
+                    "(none)".to_string()
                 } else {
-                    ""
+                    keywords.join(", ")
                 },
-                trigger.target
+                match command.input {
+                    crate::extensions::InputMode::Required => "required",
+                    crate::extensions::InputMode::Optional => "optional",
+                    crate::extensions::InputMode::None => "none",
+                },
+                kind
             );
         }
-        for warning in &workflow.warnings {
+        for warning in &extension.warnings {
             println!("      note: {warning}");
         }
     }
@@ -296,15 +276,15 @@ fn cmd_list_workflows() -> i32 {
     0
 }
 
-fn cmd_remove_workflow(args: &[String]) -> i32 {
+fn cmd_remove_extension(args: &[String]) -> i32 {
     let Some(id) = args.first() else {
-        eprintln!("usage: kestrel remove-workflow <id>");
+        eprintln!("usage: kestrel remove-extension <id>");
         return 2;
     };
-    let mut manager = WorkflowManager::load();
+    let mut manager = ExtensionManager::load();
     match manager.remove(id) {
         Ok(()) => {
-            println!("Removed workflow {id}");
+            println!("Removed extension {id}");
             0
         }
         Err(error) => {
@@ -314,114 +294,114 @@ fn cmd_remove_workflow(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_run_workflow(args: &[String]) -> i32 {
-    let Some(id) = args.first() else {
-        eprintln!("usage: kestrel run-workflow <id> [query]");
+fn apply_effect(effect: &Effect, apps: &[AppEntry]) -> Result<(), String> {
+    match effect {
+        Effect::Copy(text) => {
+            let mut clipboard = arboard::Clipboard::new()
+                .map_err(|error| format!("Clipboard is unavailable: {error}"))?;
+            clipboard
+                .set_text(text.clone())
+                .map_err(|error| format!("Could not write to clipboard: {error}"))
+        }
+        Effect::OpenUrl(url) => open::open_url(url),
+        Effect::OpenPath(path) => {
+            open::open_path(&crate::util::expand_tilde(&path.to_string_lossy()))
+        }
+        Effect::LaunchApp {
+            app,
+            program,
+            args,
+            cwd,
+        } => match engine::resolve_launch(
+            app.as_deref(),
+            program.as_deref(),
+            args,
+            cwd.as_deref(),
+            apps,
+        )? {
+            engine::LaunchTarget::Launch { program, args, cwd } => {
+                open::launch(&program, &args, cwd.as_deref())
+            }
+            engine::LaunchTarget::OpenPath(path) => open::open_path(&path),
+        },
+        Effect::Notify { .. } => Ok(()),
+    }
+}
+
+fn cmd_run_extension(args: &[String]) -> i32 {
+    let mut dry_run = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        if arg == "--dry-run" {
+            dry_run = true;
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    let Some(id) = positional.first() else {
+        eprintln!("usage: kestrel run-extension <id> [command-id] [query] [--dry-run]");
         return 2;
     };
-    let manager = WorkflowManager::load();
-    let Some(workflow) = manager.by_id(id) else {
-        eprintln!("kestrel: no workflow with id `{id}`");
+    let manager = ExtensionManager::load();
+    let Some(extension) = manager.by_id(id) else {
+        eprintln!("kestrel: no extension with id `{id}`");
         return 1;
     };
-    let Some(first_trigger) = workflow.triggers.first() else {
-        eprintln!("kestrel: workflow `{id}` has no triggers");
-        return 1;
-    };
-    let mut query = args[1..].join(" ");
-    if query.trim().is_empty() {
-        query = first_trigger.keyword.clone();
-    } else if !workflow.triggers.iter().any(|trigger| {
-        let keyword = trigger.keyword.to_lowercase();
-        let q = query.to_lowercase();
-        q == keyword || q.starts_with(&format!("{keyword} "))
-    }) {
-        query = format!("{} {}", first_trigger.keyword, query);
+    let rest = &positional[1..];
+    let (command, query) =
+        if let Some(candidate) = rest.first().and_then(|value| extension.command(value)) {
+            (candidate.clone(), rest[1..].join(" "))
+        } else if extension.commands.len() == 1 {
+            (extension.commands[0].clone(), rest.join(" "))
+        } else if rest.is_empty() {
+            eprintln!(
+                "kestrel: extension `{id}` has multiple commands; specify one: {}",
+                extension
+                    .commands
+                    .iter()
+                    .map(|command| command.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return 2;
+        } else {
+            (extension.commands[0].clone(), rest.join(" "))
+        };
+    let keyword = extension
+        .command_primary_keyword(&command)
+        .or_else(|| extension.keywords.first().cloned())
+        .unwrap_or_default();
+    if !manager.is_enabled(&extension.id) {
+        eprintln!("warning: extension `{}` is disabled", extension.id);
     }
-    let Some((trigger, rest)) = workflow.match_trigger(&query) else {
-        eprintln!("kestrel: query `{query}` does not match a trigger");
-        return 1;
-    };
-    let Some(object) = workflow.object(&trigger.target) else {
-        eprintln!("kestrel: trigger target `{}` is missing", trigger.target);
-        return 1;
-    };
-    match object {
-        Object::ScriptFilter(_) => {
-            let outcome = run_script_filter(
-                workflow,
-                &trigger.target,
-                &rest,
-                &std::collections::BTreeMap::new(),
-            );
-            let items = match workflow.object(&trigger.target) {
-                Some(Object::ScriptFilter(filter)) if filter.filter_results => {
-                    crate::search::filter_workflow_items(&outcome.items, &rest)
-                        .into_iter()
-                        .map(|(_, item)| item.clone())
-                        .collect::<Vec<_>>()
-                }
-                _ => outcome.items.clone(),
-            };
-            let output = json!({
-                "workflow": workflow.id,
-                "filter": trigger.target,
-                "query": rest,
-                "items": items,
-                "variables": outcome.variables,
-                "error": outcome.error,
-                "duration_ms": outcome.duration_ms,
-                "logs": outcome.logs,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into())
-            );
-            if outcome.error.is_some() {
-                1
-            } else {
-                0
+    let outcome = engine::run_command(&extension, &command, &query, &keyword);
+    let mut errors = outcome.errors.clone();
+    if !dry_run && errors.is_empty() {
+        let apps = apps::scan_applications();
+        for effect in &outcome.effects {
+            if let Err(error) = apply_effect(effect, &apps) {
+                errors.push(error);
             }
         }
-        other => {
-            if matches!(other, Object::ScriptFilter(_)) {
-                unreachable!();
-            }
-            let args_vec = if rest.is_empty() {
-                Vec::new()
-            } else {
-                vec![rest.clone()]
-            };
-            let outcome = run_action_chain(
-                workflow,
-                &trigger.target,
-                &args_vec,
-                &std::collections::BTreeMap::new(),
-            );
-            let effects: Vec<String> = outcome
-                .effects
-                .iter()
-                .map(|effect| format!("{effect:?}"))
-                .collect();
-            let output = json!({
-                "workflow": workflow.id,
-                "query": rest,
-                "dry_run": true,
-                "effects": effects,
-                "errors": outcome.errors,
-                "logs": outcome.logs,
-                "note": "CLI run-workflow does not apply effects; launch the GUI to action workflow results.",
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into())
-            );
-            if outcome.errors.is_empty() {
-                0
-            } else {
-                1
-            }
-        }
+    }
+    let output = json!({
+        "extension": extension.id,
+        "command": command.id,
+        "query": query,
+        "dry_run": dry_run,
+        "effects": outcome.effects.iter().map(Effect::describe).collect::<Vec<_>>(),
+        "message": outcome.message,
+        "logs": outcome.logs,
+        "errors": errors,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into())
+    );
+    if errors.is_empty() {
+        0
+    } else {
+        1
     }
 }
 
@@ -448,11 +428,11 @@ fn cmd_doctor() -> i32 {
     }
     let app_list = apps::scan_applications();
     println!("applications: {}", app_list.len());
-    let manager = WorkflowManager::load();
+    let manager = ExtensionManager::load();
     println!(
-        "workflows: {} ({} triggers, {} errors)",
-        manager.workflows.len(),
-        manager.trigger_count(),
+        "extensions: {} ({} commands, {} errors)",
+        manager.extensions.len(),
+        manager.command_count(),
         manager.errors.len()
     );
     for error in &manager.errors {
@@ -504,8 +484,8 @@ mod tests {
 
     #[test]
     fn help_lists_commands() {
-        assert!(HELP.contains("import"));
-        assert!(HELP.contains("run-workflow"));
+        assert!(HELP.contains("install-preset"));
+        assert!(HELP.contains("run-extension"));
     }
 
     #[test]

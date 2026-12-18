@@ -1,7 +1,4 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemKind {
@@ -12,7 +9,7 @@ pub enum ItemKind {
     WebSearch,
     Clipboard,
     Snippet,
-    Workflow,
+    Extension,
     Command,
     Setting,
     History,
@@ -30,7 +27,7 @@ impl ItemKind {
             ItemKind::WebSearch => "Web Search",
             ItemKind::Clipboard => "Clipboard",
             ItemKind::Snippet => "Snippet",
-            ItemKind::Workflow => "Workflow",
+            ItemKind::Extension => "Extension",
             ItemKind::Command => "Command",
             ItemKind::Setting => "Settings",
             ItemKind::History => "History",
@@ -53,7 +50,7 @@ pub enum SettingsTab {
     Appearance,
     Files,
     Clipboard,
-    Workflows,
+    Extensions,
     About,
 }
 
@@ -63,7 +60,7 @@ impl SettingsTab {
         SettingsTab::Appearance,
         SettingsTab::Files,
         SettingsTab::Clipboard,
-        SettingsTab::Workflows,
+        SettingsTab::Extensions,
         SettingsTab::About,
     ];
 
@@ -73,7 +70,7 @@ impl SettingsTab {
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Files => "Files",
             SettingsTab::Clipboard => "Clipboard",
-            SettingsTab::Workflows => "Workflows",
+            SettingsTab::Extensions => "Extensions",
             SettingsTab::About => "About",
         }
     }
@@ -84,7 +81,7 @@ impl SettingsTab {
             SettingsTab::Appearance => "A",
             SettingsTab::Files => "F",
             SettingsTab::Clipboard => "C",
-            SettingsTab::Workflows => "W",
+            SettingsTab::Extensions => "E",
             SettingsTab::About => "i",
         }
     }
@@ -115,20 +112,6 @@ impl SystemCommand {
     }
 }
 
-/// State passed to the workflow engine when a script-filter result is actioned.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkflowSelection {
-    pub workflow_id: String,
-    /// The script-filter/object that produced the item.
-    pub node_id: String,
-    /// First connected object to execute, if any.
-    pub next: Option<String>,
-    pub args: Vec<String>,
-    pub variables: BTreeMap<String, String>,
-    pub valid: bool,
-    pub autocomplete: Option<String>,
-}
-
 #[derive(Clone, Debug)]
 pub enum Action {
     /// Spawn a local program (desktop applications on Linux).
@@ -140,15 +123,14 @@ pub enum Action {
     OpenUrl(String),
     /// Copy text (or an item) to the clipboard.
     CopyText(String),
-    /// A result produced by a workflow script filter.
-    WorkflowResult(WorkflowSelection),
-    /// A keyword trigger connected directly to a workflow action.
-    WorkflowTrigger {
-        workflow_id: String,
-        target: String,
-        args: Vec<String>,
+    /// Run a command declared by an installed extension.
+    ExtensionCommand {
+        extension_id: String,
+        command_id: String,
+        args: String,
+        keyword: String,
     },
-    /// Replace the search text (workflow autocomplete / placeholder).
+    /// Replace the search text (autocomplete / prompt a command argument).
     Autocomplete(String),
     Settings(Option<SettingsTab>),
     System(SystemCommand),
@@ -156,7 +138,7 @@ pub enum Action {
     RunShell(String),
     ClearClipboard,
     ReindexFiles,
-    ReloadWorkflows,
+    ReloadExtensions,
     Hide,
     Quit,
     None,
@@ -173,7 +155,7 @@ pub struct LauncherItem {
     pub badge: Option<String>,
     pub path: Option<PathBuf>,
     pub copy_text: Option<String>,
-    /// Optional icon file for workflow-provided icons (PNG/JPEG).
+    /// Optional icon file for extension-provided icons (PNG/JPEG).
     pub icon_path: Option<PathBuf>,
     pub valid: bool,
 }
@@ -236,13 +218,7 @@ impl LauncherItem {
             Action::OpenPath(path) | Action::Reveal(path) => Some(path.display().to_string()),
             Action::OpenUrl(url) => Some(url.clone()),
             Action::CopyText(text) => Some(text.clone()),
-            Action::WorkflowResult(selection) => {
-                if selection.args.is_empty() {
-                    None
-                } else {
-                    Some(selection.args.join("\n"))
-                }
-            }
+            Action::ExtensionCommand { args, .. } if !args.is_empty() => Some(args.clone()),
             _ => self.path.as_ref().map(|path| path.display().to_string()),
         }
     }
@@ -253,92 +229,4 @@ impl LauncherItem {
             _ => None,
         })
     }
-}
-
-/// A result returned by a workflow script filter. Mirrors the Alfred JSON format.
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct WorkflowResultItem {
-    #[serde(default)]
-    pub uid: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub subtitle: Option<String>,
-    #[serde(default)]
-    pub arg: Option<serde_json::Value>,
-    #[serde(default)]
-    pub autocomplete: Option<String>,
-    #[serde(default = "default_valid")]
-    pub valid: bool,
-    #[serde(default)]
-    pub r#match: Option<String>,
-    #[serde(default)]
-    pub icon: Option<WorkflowIcon>,
-    #[serde(default)]
-    pub variables: BTreeMap<String, String>,
-    #[serde(default, rename = "type")]
-    pub result_type: Option<String>,
-    #[serde(default)]
-    pub quicklookurl: Option<String>,
-}
-
-fn default_valid() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct WorkflowIcon {
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default, rename = "type")]
-    pub icon_type: Option<String>,
-    #[serde(default)]
-    pub resize: Option<String>,
-}
-
-impl WorkflowResultItem {
-    pub fn title_text(&self) -> String {
-        self.title
-            .clone()
-            .unwrap_or_else(|| "Untitled result".to_string())
-    }
-
-    /// Flatten Alfred's `arg` (string, number, bool or array) into argv entries.
-    pub fn args(&self) -> Vec<String> {
-        match &self.arg {
-            Some(serde_json::Value::Array(values)) => values
-                .iter()
-                .map(|value| match value {
-                    serde_json::Value::String(text) => text.clone(),
-                    other => other.to_string(),
-                })
-                .collect(),
-            Some(serde_json::Value::String(text)) => vec![text.clone()],
-            Some(serde_json::Value::Null) | None => Vec::new(),
-            Some(other) => vec![other.to_string()],
-        }
-    }
-}
-
-/// Parse the top-level JSON emitted by a Script Filter.
-#[derive(Clone, Debug, Deserialize, Default)]
-pub struct WorkflowScriptOutput {
-    #[serde(default)]
-    pub items: Vec<WorkflowResultItem>,
-    #[serde(default)]
-    pub variables: BTreeMap<String, String>,
-    #[serde(default)]
-    pub skipknowledge: bool,
-    #[serde(default)]
-    pub rerun: Option<f64>,
-    #[serde(default)]
-    pub cache: Option<WorkflowCacheHint>,
-}
-
-#[derive(Clone, Debug, Deserialize, Default)]
-pub struct WorkflowCacheHint {
-    #[serde(default)]
-    pub seconds: u64,
-    #[serde(default)]
-    pub loosereload: bool,
 }

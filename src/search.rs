@@ -1,24 +1,19 @@
-//! Pure search composition for built-in features and applications/files.
+//! Pure search composition for built-in features, applications and files.
 //!
-//! Workflow triggers and asynchronous script filters are orchestrated by the
+//! Extension matching and asynchronous scripting are orchestrated by the
 //! application layer; this module turns the current indexes and query into a
-//! ranked, render-ready list without touching the UI or spawning processes.
-
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+//! ranked, render-ready list without touching the UI.
 
 use crate::config::{Config, Snippet};
+use crate::extensions::model::percent_encode;
+use crate::extensions::{ExtensionManager, ExtensionQuery, InputMode};
 use crate::fileindex::{display_path, FileIndex};
 use crate::fuzzy;
-use crate::model::{
-    Action, ItemKind, LauncherItem, SettingsTab, SystemCommand, WorkflowResultItem,
-    WorkflowSelection,
-};
+use crate::model::{Action, ItemKind, LauncherItem, SettingsTab, SystemCommand};
 use crate::platform::apps::AppEntry;
 use crate::platform::clipboard::ClipboardHistory;
 use crate::usage::UsageStore;
 use crate::util::{human_age, truncate_chars};
-use crate::workflows::model::{percent_encode, Workflow};
 
 pub const SETTINGS_KEYWORDS: [&str; 2] = ["settings", "preferences"];
 
@@ -61,8 +56,8 @@ fn truncate_title(text: &str, max_chars: usize) -> String {
     )
 }
 
-/// Compose built-in results for a query. Workflow keywords should be checked by
-/// the caller first.
+/// Compose built-in results for a query. Extension keywords should be checked
+/// by the caller first.
 pub fn core_search(
     query: &str,
     config: &Config,
@@ -113,7 +108,11 @@ pub fn core_search(
     }
 
     // Clipboard history.
-    if let Some(rest) = split_keyword(trimmed, &config.clipboard_keyword) {
+    let clipboard_keywords = config.clipboard_keywords();
+    if let Some(rest) = clipboard_keywords
+        .iter()
+        .find_map(|keyword| split_keyword(trimmed, keyword))
+    {
         return clipboard_results(rest, config, clipboard);
     }
 
@@ -249,7 +248,7 @@ impl BuiltinCommand {
                 "recycle bin",
                 "trash",
             ],
-            Self::Reload => &["reload workflows", "reload", "refresh"],
+            Self::Reload => &["reload extensions", "reload", "refresh"],
             Self::Reindex => &["rebuild index", "reindex", "index files"],
             Self::Quit => &["quit kestrel", "quit", "exit"],
         }
@@ -262,10 +261,10 @@ impl BuiltinCommand {
             Self::EmptyTrash => system_command_item(SystemCommand::EmptyTrash),
             Self::Reload => LauncherItem::new(
                 "command:reload",
-                "Reload workflows and applications",
-                "Re-read workflows, the application index, and configuration",
+                "Reload extensions and applications",
+                "Re-read extensions, the application index, and configuration",
                 ItemKind::Command,
-                Action::ReloadWorkflows,
+                Action::ReloadExtensions,
             )
             .with_badge("COMMAND"),
             Self::Reindex => LauncherItem::new(
@@ -769,157 +768,140 @@ fn snippet_results(query: &str, snippets: &[Snippet]) -> CoreSearchResult {
     }
 }
 
-/// Filter Script Filter items locally (Alfred's "Alfred filters results" mode).
-/// Returns matches in ranked order along with their score.
-pub fn filter_workflow_items<'a>(
-    items: &'a [WorkflowResultItem],
+/// Build launcher items for an enabled extension command or command menu.
+pub fn extension_search(
     query: &str,
-) -> Vec<(f32, &'a WorkflowResultItem)> {
-    let query_lower = query.trim().to_lowercase();
-    if query_lower.is_empty() {
-        return items.iter().map(|item| (0.0, item)).collect();
-    }
-    let mut matches = Vec::new();
-    for item in items {
-        let match_text = item
-            .r#match
-            .clone()
-            .unwrap_or_else(|| item.title_text())
-            .to_lowercase();
-        let subtitle = item.subtitle.clone().unwrap_or_default().to_lowercase();
-        let score = match fuzzy::score_terms(&query_lower, &match_text) {
-            Some(score) => Some(score),
-            None => fuzzy::score_terms(&query_lower, &subtitle).map(|score| score * 0.5),
-        };
-        if let Some(score) = score {
-            matches.push((score, item));
+    manager: &ExtensionManager,
+    max_results: usize,
+) -> Option<CoreSearchResult> {
+    let matched = manager.match_query(query)?;
+    let mut items = Vec::new();
+    let section = match &matched {
+        ExtensionQuery::Command { extension, .. } | ExtensionQuery::Menu { extension, .. } => {
+            format!("Extension · {}", extension.name)
+        }
+    };
+    match matched {
+        ExtensionQuery::Command {
+            extension,
+            command,
+            args,
+            keyword,
+        } => {
+            let id = format!("extension:{}:{}", extension.id, command.id);
+            let description = command.description.trim();
+            let subtitle = if description.is_empty() {
+                format!("{} · press Enter", extension.name)
+            } else {
+                format!("{} · {description}", extension.name)
+            };
+            match command.input {
+                InputMode::Required if args.trim().is_empty() => {
+                    let mut item = LauncherItem::new(
+                        id,
+                        format!("Type an argument for {}", command.name),
+                        format!("{} · {}", extension.name, keyword),
+                        ItemKind::Extension,
+                        Action::Autocomplete(format!("{keyword} ")),
+                    )
+                    .with_badge(extension.name.clone());
+                    item.valid = false;
+                    items.push(item);
+                }
+                InputMode::None if !args.trim().is_empty() => {
+                    let mut item = LauncherItem::new(
+                        id,
+                        format!("{} takes no arguments", command.name),
+                        format!("Clear the text after `{keyword}`"),
+                        ItemKind::Info,
+                        Action::None,
+                    )
+                    .with_badge(extension.name.clone());
+                    item.valid = false;
+                    items.push(item);
+                }
+                _ => {
+                    let mut item = LauncherItem::new(
+                        id,
+                        command.name.clone(),
+                        subtitle,
+                        ItemKind::Extension,
+                        Action::ExtensionCommand {
+                            extension_id: extension.id.clone(),
+                            command_id: command.id.clone(),
+                            args,
+                            keyword,
+                        },
+                    )
+                    .with_badge(extension.name.clone());
+                    item.score = 100.0;
+                    items.push(item);
+                }
+            }
+        }
+        ExtensionQuery::Menu {
+            extension,
+            commands,
+            filter,
+        } => {
+            if commands.is_empty() {
+                let mut item = LauncherItem::new(
+                    format!("extension:{}:no-match", extension.id),
+                    "No matching commands",
+                    format!("Extension · {} · {}", extension.name, filter),
+                    ItemKind::Info,
+                    Action::None,
+                )
+                .with_badge(extension.name.clone());
+                item.valid = false;
+                items.push(item);
+            } else {
+                for command in commands {
+                    let id = format!("extension:{}:{}", extension.id, command.id);
+                    let description = command.description.trim();
+                    let subtitle = if description.is_empty() {
+                        let keywords = extension.command_keywords(&command).join(", ");
+                        if keywords.is_empty() {
+                            extension.name.clone()
+                        } else {
+                            format!("{} · {keywords}", extension.name)
+                        }
+                    } else {
+                        format!("{} · {description}", extension.name)
+                    };
+                    let action = match command.input {
+                        InputMode::Required => {
+                            let keyword = extension
+                                .command_primary_keyword(&command)
+                                .or_else(|| extension.keywords.first().cloned())
+                                .unwrap_or_default();
+                            Action::Autocomplete(format!("{keyword} "))
+                        }
+                        InputMode::Optional | InputMode::None => Action::ExtensionCommand {
+                            extension_id: extension.id.clone(),
+                            command_id: command.id.clone(),
+                            args: String::new(),
+                            keyword: extension
+                                .command_primary_keyword(&command)
+                                .or_else(|| extension.keywords.first().cloned())
+                                .unwrap_or_default(),
+                        },
+                    };
+                    let item = LauncherItem::new(
+                        id,
+                        command.name.clone(),
+                        subtitle,
+                        ItemKind::Extension,
+                        action,
+                    )
+                    .with_badge(extension.name.clone());
+                    items.push(item);
+                }
+            }
         }
     }
-    matches.sort_by(|(a, _), (b, _)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    matches
-}
-
-/// Convert one Script Filter JSON item into a render-ready launcher item.
-pub fn workflow_result_item(
-    workflow: &Workflow,
-    filter_id: &str,
-    item: &WorkflowResultItem,
-    session_variables: &BTreeMap<String, String>,
-    score: f32,
-) -> LauncherItem {
-    let args = item.args();
-    let next = workflow.next_objects(filter_id).first().cloned();
-    let mut variables: BTreeMap<String, String> = session_variables.clone();
-    variables.extend(item.variables.clone());
-    let mut copy_text = if args.is_empty() {
-        None
-    } else {
-        Some(args.join("\n"))
-    };
-    if copy_text.is_none() {
-        copy_text = item.subtitle.clone().filter(|text| !text.trim().is_empty());
-    }
-    let selection = WorkflowSelection {
-        workflow_id: workflow.id.clone(),
-        node_id: filter_id.to_string(),
-        next,
-        args: args.clone(),
-        variables,
-        valid: item.valid,
-        autocomplete: item.autocomplete.clone(),
-    };
-    let mut launcher_item = LauncherItem::new(
-        format!(
-            "workflow:{}:{}:{}",
-            workflow.id,
-            filter_id,
-            item.uid.clone().unwrap_or_else(|| item.title_text())
-        ),
-        item.title_text(),
-        item.subtitle.clone().unwrap_or_default(),
-        ItemKind::Workflow,
-        Action::WorkflowResult(selection),
-    )
-    .with_badge(workflow.name.clone());
-    launcher_item.score = score;
-    launcher_item.copy_text = copy_text;
-    launcher_item.valid = item.valid;
-    launcher_item.icon_path = workflow_icon_path(workflow, item.icon.as_ref());
-    launcher_item
-}
-
-fn workflow_icon_path(
-    workflow: &Workflow,
-    icon: Option<&crate::model::WorkflowIcon>,
-) -> Option<PathBuf> {
-    let icon = icon?;
-    if icon
-        .icon_type
-        .as_deref()
-        .is_some_and(|kind| kind != "fileicon")
-    {
-        return None;
-    }
-    if icon.icon_type.as_deref() == Some("fileicon") {
-        // Rendering a file icon needs a platform thumbnailer; fall back to the
-        // generated plugin tile rather than showing an unrelated image.
-        return None;
-    }
-    let path = icon.path.as_deref()?;
-    let resolved = crate::util::expand_tilde(path);
-    let resolved = if resolved.is_absolute() {
-        resolved
-    } else {
-        workflow.dir.join(resolved)
-    };
-    let extension = resolved
-        .extension()
-        .and_then(|ext| ext.to_str())?
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
-        return None;
-    }
-    resolved.is_file().then_some(resolved)
-}
-
-/// Build the placeholder shown while a script filter is still running.
-pub fn workflow_placeholder(
-    workflow: &Workflow,
-    filter_id: &str,
-    query: &str,
-    pending: bool,
-) -> LauncherItem {
-    let (title, subtitle) = match workflow.object(filter_id) {
-        Some(crate::workflows::model::Object::ScriptFilter(filter)) => (
-            filter
-                .placeholder_title
-                .clone()
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or_else(|| format!("{} · {}", workflow.name, query)),
-            if pending {
-                filter
-                    .placeholder_subtitle
-                    .clone()
-                    .unwrap_or_else(|| "Searching…".to_string())
-            } else {
-                filter
-                    .placeholder_subtitle
-                    .clone()
-                    .unwrap_or_else(|| "Type to search this workflow".to_string())
-            },
-        ),
-        _ => (workflow.name.clone(), "Workflow".into()),
-    };
-    let mut item = LauncherItem::new(
-        format!("workflow:{}:{}:placeholder", workflow.id, filter_id),
-        title,
-        subtitle,
-        ItemKind::Workflow,
-        Action::None,
-    )
-    .with_badge(workflow.name.clone());
-    item.valid = false;
-    item
+    items.truncate(max_results);
+    Some(CoreSearchResult { items, section })
 }
 
 #[cfg(test)]
@@ -927,7 +909,7 @@ mod tests {
     use super::*;
     use crate::fileindex::FileEntry;
     use crate::platform::apps::{parse_desktop_entry, AppEntry};
-    use crate::workflows::model::{CopyText, Object};
+    use std::path::PathBuf;
 
     fn app(name: &str) -> AppEntry {
         AppEntry {
@@ -1118,6 +1100,46 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_search_accepts_short_keyword_and_aliases() {
+        let config = Config::default();
+        let mut clipboard = ClipboardHistory::default();
+        assert!(clipboard.add("budget 2026 invoice".into(), 100, 200, 7));
+        for query in [
+            "clip",
+            "cb",
+            "clipboard",
+            "clip inv",
+            "cb 2026",
+            "clipboard budget",
+        ] {
+            let result = core_search(
+                query,
+                &config,
+                &[],
+                &FileIndex::default(),
+                &UsageStore::default(),
+                &clipboard,
+                &[],
+            );
+            assert_eq!(result.section, "Clipboard History", "query: {query}");
+            assert_eq!(
+                result.items[0].title, "budget 2026 invoice",
+                "query: {query}"
+            );
+        }
+        let result = core_search(
+            "clipfoo",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &clipboard,
+            &[],
+        );
+        assert_ne!(result.section, "Clipboard History");
+    }
+
+    #[test]
     fn snippets_search_and_copy() {
         let config = Config::default();
         let snippets = vec![Snippet {
@@ -1136,33 +1158,6 @@ mod tests {
         );
         assert_eq!(result.items[0].title, "Signature");
         assert!(matches!(result.items[0].action, Action::CopyText(_)));
-    }
-
-    #[test]
-    fn workflow_items_convert_to_launcher_items() {
-        let mut workflow = Workflow::new("demo", "Demo Plugin");
-        workflow.objects.insert(
-            "copy".into(),
-            Object::Copy(CopyText {
-                text: "{query}".into(),
-            }),
-        );
-        workflow
-            .connections
-            .insert("filter".into(), vec!["copy".into()]);
-        let json =
-            r#"{"title":"Result","subtitle":"Sub","arg":"the value","icon":{"path":"icon.png"}}"#;
-        let item: WorkflowResultItem = serde_json::from_str(json).unwrap();
-        let launcher = workflow_result_item(&workflow, "filter", &item, &BTreeMap::new(), 3.0);
-        assert_eq!(launcher.title, "Result");
-        assert_eq!(launcher.badge.as_deref(), Some("Demo Plugin"));
-        match launcher.action {
-            Action::WorkflowResult(selection) => {
-                assert_eq!(selection.args, vec!["the value"]);
-                assert_eq!(selection.next.as_deref(), Some("copy"));
-            }
-            other => panic!("unexpected action: {other:?}"),
-        }
     }
 
     // A tiny test-only helper for inspecting web actions.

@@ -4,7 +4,7 @@
 
 | 平台 | 状态 |
 | --- | --- |
-| Linux x86_64 | 在本环境构建；X11/Xvfb + 软件 Mesa 下实际启动 GUI，用真实键盘/鼠标事件验证了搜索、工作流、Enter 动作、剪贴板历史、IPC 唤起、设置页和明暗主题切换。另验证了窗口图标属性、最小化后的焦点恢复、Wayland `GlobalShortcuts` portal 客户端的绑定/激活/重新绑定（使用本地 mock portal），以及托盘服务向 mock StatusNotifierWatcher 注册。热键切换判定和托盘图标渲染色值由单元测试覆盖。 |
+| Linux x86_64 | 在本环境构建；X11/Xvfb + 软件 Mesa 下实际启动 GUI，用真实键盘/鼠标事件验证了搜索、扩展、Enter 动作、剪贴板历史、IPC 唤起、设置页和明暗主题切换。另验证了窗口图标属性、最小化后的焦点恢复、Wayland `GlobalShortcuts` portal 客户端的绑定/激活/重新绑定（使用本地 mock portal），以及托盘服务向 mock StatusNotifierWatcher 注册。热键切换判定和托盘图标渲染色值由单元测试覆盖。 |
 | macOS | 代码路径与平台依赖已实现（`open`、`arboard`、`global-hotkey`、系统命令 cfg），未在 macOS 主机上编译/运行；CI 矩阵已配置。 |
 | Windows | 在本机 Windows 桌面会话编译并运行了 release exe（GUI 子系统，无控制台窗口）。用真实键盘/鼠标事件验证了通知区域托盘图标可见且已向 Explorer 注册、左键点击切换显示/隐藏、右键菜单退出、窗口/任务栏图标、`Alt+Space` 全局热键的最小化/恢复/置前，以及 `kestrel --show` 唤起已最小化实例；CLI 子命令在终端和重定向下输出正常。另在真实 GUI 中验证了应用搜索优先于文件、应用显示从 Shell 提取的独立图标、桌面 `.lnk` 不再作为文件重复列出、系统命令模糊匹配优先展示、从搜索结果启动 Notepad，以及空查询紧凑窗口、输入展开/清空回缩、右侧设置按钮、托盘设置菜单和失去焦点隐藏开关。其余 Windows 代码路径（Explorer 定位、PowerShell 回收站、Win32 锁屏/睡眠）已编译，未逐项做真机交互验证。 |
 
@@ -20,12 +20,11 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 文件索引/搜索 | ✅ | 🟡 | 🟡 | 同一套后台索引；跨平台路径处理。 |
 | 计算器/单位换算 | ✅ | ✅ | ✅ | 纯 Rust。 |
 | 网页搜索关键字与回退 | ✅ | ✅ | ✅ | 使用系统默认浏览器。 |
-| 剪贴板文本历史 | ✅ | 🟡 | 🟡 | 由 `arboard` 实现；Linux Wayland 需要支持 data-control 的合成器；只保存文本。默认关闭。 |
+| 剪贴板文本历史 | ✅ | 🟡 | 🟡 | 由 `arboard` 实现；Linux Wayland 需要支持 data-control 的合成器；只保存文本。默认关闭；默认关键字 `clip`（别名 `cb`、`clipboard`），启动器内 `Ctrl+Shift+V`（macOS `Cmd+Shift+V`）可直接打开。使用与限制说明见 [CLIPBOARD.md](CLIPBOARD.md)。 |
 | 复制结果到剪贴板 | ✅ | ✅ | ✅ | 自动粘贴到前台应用 ❌。 |
 | 文本片段搜索/复制 | ✅ | ✅ | ✅ | 自动按键展开 ❌。 |
 | 系统命令 | 🟡 | 🟡 | 🟡 | 锁屏/睡眠/清空回收站按平台调用外部工具，未在所有桌面环境验证。 |
-| 工作流 Script Filter/动作链 | ✅ | 🟡 | 🟡 | 脚本需要对应解释器存在。macOS 的 AppleScript 未支持。 |
-| Alfred `.alfredworkflow` 导入 | ✅ | 🟡 | 🟡 | 支持 bash/zsh 以及外部脚本；Windows 需 Git Bash/msys 等提供 `bash`/`sh` 才能运行内联 shell 工作流。 |
+| 扩展（多命令/声明式动作/JavaScript） | ✅ | 🟡 | 🟡 | 内嵌 QuickJS 运行扩展脚本，不依赖系统 Node/Python；支持预设、`launch_app` 启动本地 Agent、权限校验与 AI 生成 `extension.json` 桥接。 |
 | 全局唤起热键 | 🟡 | 🟡 | ✅ | 切换语义：未聚焦时显示并置前，再次按下（窗口已聚焦时）最小化隐藏。Linux X11 使用 `global-hotkey`；Linux Wayland 使用 XDG `GlobalShortcuts` portal（需要合成器/桌面支持、host app id/桌面条目，并可能要求用户确认；mock 流程已验证）；Windows 使用 `global-hotkey` 的 Win32 `RegisterHotKey` 并已在真实桌面验证 `Alt+Space`。X11/Windows/macOS 通过窗口层级请求置顶；原生 Wayland 只能请求激活/置前，不能强制持续置顶。没有 portal 时可绑定系统快捷键到 `kestrel --show`。 |
 | 单实例 IPC | ✅ | 🟡 | 🟡 | `127.0.0.1:47653`；端口被占用时功能退化但应用仍可使用。 |
 | 主题/强调色/透明度 | ✅ | ✅ | ✅ | 透明需要合成器；不透明时不影响可读性。 |
@@ -33,22 +32,14 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 真实应用图标 | 🟡 | ❌ | ✅ | Linux 查找 freedesktop 图标主题里的 PNG，SVG 不解析；Windows 通过 `SHGetFileInfoW` + GDI 从 `.lnk/.exe/.url` 提取各自图标为 32×32 PNG，缓存到 `cache/app-icons/`，首次并行提取并在后续启动复用；macOS 使用统一的类型图标块。 |
 | 任务栏图标 / 系统托盘 / 最小化唤起 | 🟡 | 🟡 | ✅ | 窗口允许任务栏按钮；X11/Windows/macOS 使用窗口自绘图标，Wayland 通过匹配的隐藏桌面条目和用户 hicolor 图标提供图标。Linux 额外启动 StatusNotifierItem 托盘图标（点击/菜单切换显示，菜单可退出）；GNOME 需要安装并启用 AppIndicator/KStatusNotifierItem 扩展。Windows 使用原生 Win32 `Shell_NotifyIconW` 通知区域图标（左键切换、右键菜单切换/退出、Explorer 重启后自动恢复；已真机验证），托盘点击导致的失焦不会影响切换判定。`Esc` 或再次按热键最小化窗口，保留任务栏/Dock 按钮，点击任务栏、托盘或热键可恢复启动器。Linux X11 验证了任务栏图标属性和焦点恢复逻辑；未在真实 macOS 任务栏或真实 GNOME AppIndicator 顶栏上测试。 |
 
-## 未实现的 Alfred 能力
+## 当前未实现的扩展能力
 
-这些能力在逆向报告中确认存在于 Alfred 6，但 Kestrel 目前有意不做或尚未来得及做：
-
-- 联系人、日历、提醒事项、音乐库、邮件、信息、1Password 集成；
-- 浏览器书签（Safari/Chrome）；
-- 拼写检查、词典释义；
-- Quick Look/快速预览、Large Type、Universal Actions；
+- 扩展可视化/表单编辑器和在线商店；
+- 扩展脚本的受控文件、网络、异步等宿主 API；
 - 查询历史与使用统计图；
 - 富剪贴板（图片、文件列表）、自动粘贴、片段自动按键展开；
-- 系统设置搜索（依赖 macOS 的 `systemsettings*.json` 数据）；
-- Alfred Remote（iOS）及远程控制；
-- 工作流可视化编辑器、画布、通用条件/过滤/Join/Split/表达式/对话框节点；
-- AppleScript、JavaScript for Automation、Alfred UI（`.alfredui`）运行时；
-- 主题 `.alfredappearance` 导入与导出的精确兼容；
-- macOS 系统命令全集（eject、volume、screensaver、force quit 等）。
+- 系统设置搜索；
+- 快速预览、大字体、联系人等其他启动器扩展能力。
 
 这些缺口在 [README](../README.md) 的路线图中有对应条目；路线图不代表已交付。
 
@@ -57,7 +48,7 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 内容 | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | 配置 | `$XDG_CONFIG_HOME/kestrel` 或 `~/.config/kestrel` | `~/Library/Application Support/Kestrel` | `%APPDATA%\Kestrel` |
-| 数据/工作流 | `$XDG_DATA_HOME/kestrel` 或 `~/.local/share/kestrel` | `~/Library/Application Support/Kestrel` | `%LOCALAPPDATA%\Kestrel` |
+| 数据/扩展 | `$XDG_DATA_HOME/kestrel` 或 `~/.local/share/kestrel` | `~/Library/Application Support/Kestrel` | `%LOCALAPPDATA%\Kestrel` |
 | 缓存/文件索引 | `$XDG_CACHE_HOME/kestrel` 或 `~/.cache/kestrel` | `~/Library/Caches/Kestrel` | `%LOCALAPPDATA%\Kestrel\cache` |
 
 相关文件：
@@ -65,12 +56,12 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 ```text
 config/config.json
 config/usage.json
-config/workflows-state.json
+config/extensions-state.json
 data/clipboard.json
-data/workflows/<slug>/workflow.json
-data/workflow-data/<slug>/
+data/extensions/<slug>/extension.json
+data/extension-data/<slug>/
 cache/file-index.json
-cache/workflow-cache/<slug>/
+cache/extension-cache/<slug>/
 ```
 
 可通过 `KESTREL_CONFIG_DIR`、`KESTREL_DATA_DIR`、`KESTREL_CACHE_DIR` 覆盖，用于便携模式或隔离测试。
@@ -86,7 +77,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
   libwayland-dev libx11-dev libgl1-mesa-dev
 ```
 
-运行时需要 X11 或 Wayland、OpenGL（Mesa）以及 XDG 桌面工具。`xdg-open` 用于打开文件/链接；`bash`/`sh`/`zsh`、`python3` 取决于你安装的插件与示例。
+运行时需要 X11 或 Wayland、OpenGL（Mesa）以及 XDG 桌面工具。`xdg-open` 用于打开文件/链接；扩展脚本由内嵌 QuickJS 执行，不依赖系统解释器。
 
 ### Wayland 限制
 
@@ -111,7 +102,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 - 应用扫描根目录：`/Applications`、`/System/Applications`、`/System/Applications/Utilities`、`~/Applications`，以及环境变量 `KESTREL_EXTRA_APP_DIRS`（冒号分隔）。
 - 文件打开/定位使用 `open` / `open -R`；系统命令使用 `pmset`、`osascript` 与控制台辅助程序。
 - 实时全局热键依赖辅助功能/输入监控权限（由 macOS 的 `global-hotkey` 后端要求决定）；未授权时请用系统快捷键调用 `kestrel --show`。
-- 没有 AppleScript 工作流动作支持；导入时会被报告为不支持。示例工作流需要 `python3`。
+- 扩展脚本由内嵌 QuickJS 运行；扩展通过 `launch_app` 的 `program` 字段调用外部可执行文件时，需要自行保证该程序存在且架构兼容。
 - 未提取 `.icns`/应用真实图标。
 
 ## Windows 运行说明
@@ -124,7 +115,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 - 通过 Shell 打开 `.lnk`/`.url`/`.exe`（`open` crate）及普通文件关联。
 - 文件管理器定位使用 `explorer.exe /select,<path>`。
 - 清空回收站使用 PowerShell `Clear-RecycleBin`；锁屏/睡眠使用 `rundll32`。
-- 内联 bash/zsh 工作流需要 `bash` 或 `sh` 位于 `PATH`（例如 Git for Windows 的 `usr/bin`）；否则导入器会给出警告，脚本执行会报告找不到程序。若 `PATH` 中的 `bash` 实际是 WSL 存根（`C:\Windows\System32\bash.exe`）而本机没有可用的 WSL 发行版，脚本可能一直等待直到超时；请确保解析到 Git Bash/msys，或改用原生工作流直接调用跨平台可执行文件（如 Python/Node）。
+- 扩展脚本由内嵌 QuickJS 运行，不依赖 Git Bash、WSL 或系统 Node.js。`launch_app` 的 `app` 字段会解析 Kestrel 已扫描的开始菜单/桌面快捷方式（例如 `WorkBuddy AI`、`DeepSeek Harness`）；`program` 字段直接启动可执行文件且不经过 shell。
 - 全局热键通过 `global-hotkey` 的 Win32 `RegisterHotKey` 注册，默认 `Alt+Space`；窗口聚焦时按下最小化隐藏，未聚焦或已最小化时按下恢复并置前。
 - 通知区域图标由独立托盘线程上的隐藏消息窗口提供（`Shell_NotifyIconW` + `TaskbarCreated` 重新注册）：左键点击切换显示/隐藏，右键菜单包含 “Show / Hide Kestrel”“Settings…” 和 “Quit Kestrel”；退出时会删除图标。点击通知区域会让任务栏短暂抢走焦点，因此托盘切换按窗口是否可见判定，而不是按焦点判定。
 - 空查询时启动器只显示紧凑搜索小窗口（约 620×108），输入内容后自动展开为完整结果窗口，清空后缩回；搜索框右侧的 `SETTINGS` 按钮可打开设置。设置窗口采用更宽的导航栏、受限内容宽度、卡片和开关行布局，输入框与按钮统一高度、按钮组留有间距，数值调节改用自绘圆角滑块，并更新了浅色模式的冷灰蓝调色板。

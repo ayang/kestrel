@@ -4,6 +4,12 @@ use std::fs;
 use crate::platform::paths;
 use crate::util::atomic_write;
 
+const DEFAULT_CLIPBOARD_KEYWORD: &str = "clip";
+
+fn default_clipboard_aliases() -> Vec<String> {
+    vec!["cb".into(), "clipboard".into()]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebSearch {
     pub keyword: String,
@@ -97,6 +103,7 @@ pub struct Config {
     pub usage_ranking: bool,
     pub hide_on_blur: bool,
     pub clipboard_keyword: String,
+    pub clipboard_aliases: Vec<String>,
     pub snippet_keyword: String,
 }
 
@@ -122,7 +129,8 @@ impl Default for Config {
             max_results: 60,
             usage_ranking: true,
             hide_on_blur: false,
-            clipboard_keyword: "clipboard".into(),
+            clipboard_keyword: DEFAULT_CLIPBOARD_KEYWORD.into(),
+            clipboard_aliases: default_clipboard_aliases(),
             snippet_keyword: "snip".into(),
         }
     }
@@ -143,9 +151,31 @@ impl Config {
         if self.hotkey.trim().is_empty() {
             self.hotkey = default_hotkey();
         }
-        if self.clipboard_keyword.trim().is_empty() {
-            self.clipboard_keyword = "clipboard".into();
+        self.clipboard_keyword = self.clipboard_keyword.trim().to_string();
+        if self.clipboard_keyword.is_empty() {
+            self.clipboard_keyword = DEFAULT_CLIPBOARD_KEYWORD.into();
         }
+        // Migrate the previous default "clipboard" to the shorter primary
+        // keyword while keeping "clipboard" and "cb" as aliases.
+        if self.clipboard_keyword.eq_ignore_ascii_case("clipboard")
+            && self.clipboard_aliases == default_clipboard_aliases()
+        {
+            self.clipboard_keyword = DEFAULT_CLIPBOARD_KEYWORD.into();
+        }
+        let mut seen_keywords = std::collections::HashSet::new();
+        seen_keywords.insert(self.clipboard_keyword.to_lowercase());
+        self.clipboard_aliases = self
+            .clipboard_aliases
+            .iter()
+            .filter_map(|alias| {
+                let alias = alias.trim();
+                if alias.is_empty() || !seen_keywords.insert(alias.to_lowercase()) {
+                    None
+                } else {
+                    Some(alias.to_string())
+                }
+            })
+            .collect();
         if self.snippet_keyword.trim().is_empty() {
             self.snippet_keyword = "snip".into();
         }
@@ -198,6 +228,22 @@ impl Config {
         atomic_write(&paths::config_file(), &bytes)
     }
 
+    pub fn clipboard_keywords(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut keywords = Vec::new();
+        for keyword in std::iter::once(&self.clipboard_keyword).chain(self.clipboard_aliases.iter())
+        {
+            let keyword = keyword.trim();
+            if !keyword.is_empty() && seen.insert(keyword.to_lowercase()) {
+                keywords.push(keyword.to_string());
+            }
+        }
+        if keywords.is_empty() {
+            keywords.push(DEFAULT_CLIPBOARD_KEYWORD.to_string());
+        }
+        keywords
+    }
+
     pub fn search_by_keyword(&self, keyword: &str) -> Option<&WebSearch> {
         self.web_searches
             .iter()
@@ -237,6 +283,43 @@ mod tests {
         assert_eq!(config.file_index_max, 1_000);
         assert_eq!(config.accent, "amber");
         assert!(!config.hotkey.is_empty());
+    }
+
+    #[test]
+    fn clipboard_keywords_support_short_default_and_legacy_alias() {
+        let config = Config::default();
+        assert_eq!(
+            config.clipboard_keywords(),
+            vec![
+                "clip".to_string(),
+                "cb".to_string(),
+                "clipboard".to_string()
+            ]
+        );
+
+        let mut legacy: Config =
+            serde_json::from_str(r#"{"clipboard_keyword":"clipboard"}"#).unwrap();
+        legacy.sanitize();
+        assert_eq!(legacy.clipboard_keyword, "clip");
+        let keywords = legacy.clipboard_keywords();
+        for expected in ["clipboard", "clip", "cb"] {
+            assert!(
+                keywords.iter().any(|keyword| keyword == expected),
+                "missing {expected} in {keywords:?}"
+            );
+        }
+
+        let mut custom = Config {
+            clipboard_keyword: "  CB  ".into(),
+            clipboard_aliases: vec!["cb2".into(), "".into(), "CB".into(), "cl".into()],
+            ..Default::default()
+        };
+        custom.sanitize();
+        assert_eq!(custom.clipboard_keyword, "CB");
+        assert_eq!(
+            custom.clipboard_aliases,
+            vec!["cb2".to_string(), "cl".to_string()]
+        );
     }
 
     #[test]

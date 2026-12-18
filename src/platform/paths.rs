@@ -109,20 +109,20 @@ pub fn file_index_cache() -> PathBuf {
     cache_dir().join("file-index.json")
 }
 
-pub fn workflows_dir() -> PathBuf {
-    data_dir().join("workflows")
+pub fn extensions_dir() -> PathBuf {
+    data_dir().join("extensions")
 }
 
-pub fn workflow_state_file() -> PathBuf {
-    config_dir().join("workflows-state.json")
+pub fn extension_state_file() -> PathBuf {
+    config_dir().join("extensions-state.json")
 }
 
-pub fn workflow_data_dir(id: &str) -> PathBuf {
-    data_dir().join("workflow-data").join(id)
+pub fn extension_data_dir(id: &str) -> PathBuf {
+    data_dir().join("extension-data").join(id)
 }
 
-pub fn workflow_cache_dir(id: &str) -> PathBuf {
-    cache_dir().join("workflow-cache").join(id)
+pub fn extension_cache_dir(id: &str) -> PathBuf {
+    cache_dir().join("extension-cache").join(id)
 }
 
 /// Create the directories Kestrel expects. Errors are reported but callers may continue.
@@ -131,9 +131,9 @@ pub fn ensure_app_dirs() -> std::io::Result<()> {
         config_dir(),
         data_dir(),
         cache_dir(),
-        workflows_dir(),
-        workflow_data_dir(""),
-        workflow_cache_dir(""),
+        extensions_dir(),
+        extension_data_dir(""),
+        extension_cache_dir(""),
     ] {
         std::fs::create_dir_all(dir)?;
     }
@@ -148,6 +148,6 @@ mod tests {
     fn env_overrides_are_respected() {
         // This test only reads; it is safe to run alongside other tests.
         assert!(config_dir().is_absolute() || env_path("KESTREL_CONFIG_DIR").is_some());
-        assert!(workflows_dir().ends_with("workflows"));
+        assert!(extensions_dir().ends_with("extensions"));
     }
 }

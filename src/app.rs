@@ -1,7 +1,7 @@
-//! The egui desktop application: launcher overlay, settings, workflow runtime
+//! The egui desktop application: launcher overlay, settings, extension runtime
 //! orchestration and background helpers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,9 +16,12 @@ use eframe::egui::{
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
 use crate::config::Config;
+use crate::extensions::engine::{self, Effect, RunOutcome};
+use crate::extensions::presets;
+use crate::extensions::{Extension, ExtensionManager};
 use crate::fileindex::{self, FileIndex, IndexConfig};
 use crate::ipc::{self, IpcMessage};
-use crate::model::{Action, ItemKind, LauncherItem, SettingsTab, WorkflowResultItem};
+use crate::model::{Action, ItemKind, LauncherItem, SettingsTab};
 use crate::platform::apps::{self, AppEntry};
 use crate::platform::clipboard::{self, ClipboardHistory};
 use crate::platform::hotkey::{self, HotkeyService, HotkeyStatus};
@@ -27,10 +30,6 @@ use crate::search::{self, core_search};
 use crate::theme::{self, Theme, ACCENTS};
 use crate::usage::UsageStore;
 use crate::util::{expand_tilde, now_unix, truncate_chars};
-use crate::workflows::engine::{self, ChainOutcome, Effect, FilterOutcome};
-use crate::workflows::importer::{self, ImportReport};
-use crate::workflows::model::{ArgumentMode, Object, ScriptFilter, Workflow};
-use crate::workflows::WorkflowManager;
 use crate::{fonts, icons};
 
 pub const COMPACT_WINDOW_SIZE: [f32; 2] = [620.0, 108.0];
@@ -41,7 +40,7 @@ const SETTINGS_SIZE: Vec2 = Vec2::new(960.0, 740.0);
 const ROW_HEIGHT: f32 = 60.0;
 const FOOTER_HEIGHT: f32 = 26.0;
 const CONTROL_HEIGHT: f32 = 34.0;
-const MAX_WORKFLOW_LOGS: usize = 80;
+const MAX_EXTENSION_LOGS: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToastKind {
@@ -185,6 +184,14 @@ fn tray_toggle_should_hide(hidden: bool, minimized: Option<bool>) -> bool {
     !hidden && minimized != Some(true)
 }
 
+fn clipboard_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd+Shift+V"
+    } else {
+        "Ctrl+Shift+V"
+    }
+}
+
 #[derive(Debug)]
 enum FileEvent {
     CacheLoaded {
@@ -203,67 +210,19 @@ enum FileEvent {
 }
 
 #[derive(Debug)]
-enum WfEvent {
-    Filter {
-        request_id: u64,
-        workflow_id: String,
-        node_id: String,
-        outcome: FilterOutcome,
-    },
+enum ExtEvent {
     Action {
-        outcome: ChainOutcome,
+        extension_id: String,
+        command_id: String,
+        outcome: RunOutcome,
     },
-}
-
-struct PendingFilter {
-    request_id: u64,
-    workflow_id: String,
-    node_id: String,
-    keyword: String,
-    query: String,
-    due: Option<Instant>,
-    spawned: bool,
-    variables: BTreeMap<String, String>,
-}
-
-struct ActiveWorkflow {
-    workflow_id: String,
-    object_id: String,
-    keyword: String,
-    raw_items: Vec<WorkflowResultItem>,
-    variables: BTreeMap<String, String>,
-    waiting: bool,
-    loaded: bool,
-    error: Option<String>,
-    typed: String,
-    attempted_query: String,
-}
-
-impl ActiveWorkflow {
-    fn new(workflow_id: &str, object_id: &str, keyword: &str) -> Self {
-        Self {
-            workflow_id: workflow_id.to_string(),
-            object_id: object_id.to_string(),
-            keyword: keyword.to_string(),
-            raw_items: Vec::new(),
-            variables: BTreeMap::new(),
-            waiting: false,
-            loaded: false,
-            error: None,
-            typed: String::new(),
-            attempted_query: String::new(),
-        }
-    }
-
-    fn matches(&self, workflow_id: &str, object_id: &str) -> bool {
-        self.workflow_id == workflow_id && self.object_id == object_id
-    }
 }
 
 #[derive(Default)]
 struct KeyActions {
     quit: bool,
     settings: bool,
+    clipboard: bool,
     escape: bool,
     copy: bool,
     reveal: bool,
@@ -279,7 +238,7 @@ pub struct KestrelApp {
     config: Config,
     apps: Vec<AppEntry>,
     files: FileIndex,
-    workflows: WorkflowManager,
+    extensions: ExtensionManager,
     usage: UsageStore,
     clipboard: ClipboardHistory,
     clipboard_enabled: Arc<AtomicBool>,
@@ -298,7 +257,7 @@ pub struct KestrelApp {
     settings_hotkey: String,
     settings_roots: String,
     settings_message: Option<SettingsMessage>,
-    workflow_import_path: String,
+    extension_json_input: String,
     confirm_remove: Option<String>,
 
     wake: Arc<Wake>,
@@ -315,14 +274,10 @@ pub struct KestrelApp {
     file_progress: usize,
     file_error: Option<String>,
 
-    wf_tx: Sender<WfEvent>,
-    wf_rx: Receiver<WfEvent>,
-    active_workflow: Option<ActiveWorkflow>,
-    pending_filter: Option<PendingFilter>,
-    next_request_id: u64,
-    current_request_id: u64,
+    ext_tx: Sender<ExtEvent>,
+    ext_rx: Receiver<ExtEvent>,
     pending_action: Option<String>,
-    workflow_logs: Vec<String>,
+    extension_logs: Vec<String>,
 
     hidden: bool,
     hidden_focus_lost: bool,
@@ -356,7 +311,7 @@ impl KestrelApp {
             config.clipboard_limit,
             config.clipboard_retention_days,
         );
-        let workflows = WorkflowManager::load();
+        let extensions = ExtensionManager::load();
 
         let wake = Arc::new(Wake::default());
         wake.attach(&ctx);
@@ -401,7 +356,7 @@ impl KestrelApp {
             Arc::new(move || wake_clipboard.repaint()),
         );
 
-        let (wf_tx, wf_rx) = unbounded();
+        let (ext_tx, ext_rx) = unbounded();
         let (file_tx, file_rx) = unbounded();
 
         let wake_ipc = wake.clone();
@@ -456,7 +411,7 @@ impl KestrelApp {
             config,
             apps,
             files: FileIndex::default(),
-            workflows,
+            extensions,
             usage,
             clipboard,
             clipboard_enabled,
@@ -473,7 +428,7 @@ impl KestrelApp {
             settings_hotkey,
             settings_roots,
             settings_message: None,
-            workflow_import_path: String::new(),
+            extension_json_input: String::new(),
             confirm_remove: None,
             wake,
             hotkey,
@@ -487,14 +442,10 @@ impl KestrelApp {
             file_indexing: false,
             file_progress: 0,
             file_error: None,
-            wf_tx,
-            wf_rx,
-            active_workflow: None,
-            pending_filter: None,
-            next_request_id: 0,
-            current_request_id: 0,
+            ext_tx,
+            ext_rx,
             pending_action: None,
-            workflow_logs: Vec::new(),
+            extension_logs: Vec::new(),
             hidden: false,
             hidden_focus_lost: false,
             compact_window: true,
@@ -683,120 +634,16 @@ impl KestrelApp {
         }
     }
 
-    fn poll_workflow_events(&mut self, ctx: &Context) {
-        let mut refresh = false;
-        while let Ok(event) = self.wf_rx.try_recv() {
+    fn poll_extension_events(&mut self, ctx: &Context) {
+        while let Ok(event) = self.ext_rx.try_recv() {
             match event {
-                WfEvent::Filter {
-                    request_id,
-                    workflow_id,
-                    node_id,
+                ExtEvent::Action {
+                    extension_id,
+                    command_id,
                     outcome,
                 } => {
-                    let label = self
-                        .workflows
-                        .by_id(&workflow_id)
-                        .map(|workflow| workflow.name.clone())
-                        .unwrap_or_else(|| workflow_id.clone());
-                    self.append_workflow_logs(&label, &outcome.logs);
-                    let matches_pending = self.pending_filter.as_ref().is_some_and(|pending| {
-                        pending.request_id == request_id
-                            && pending.workflow_id == workflow_id
-                            && pending.node_id == node_id
-                    });
-                    if request_id != self.current_request_id || !matches_pending {
-                        continue;
-                    }
-                    self.pending_filter = None;
-                    if outcome.error.is_some() {
-                        self.append_workflow_log(format!(
-                            "[{label}] error: {}",
-                            outcome.error.clone().unwrap_or_default()
-                        ));
-                    }
-                    if let Some(active) = self.active_workflow.as_mut() {
-                        if active.matches(&workflow_id, &node_id) {
-                            active.waiting = false;
-                            match outcome.error {
-                                Some(error) => {
-                                    active.error = Some(error);
-                                    active.loaded = false;
-                                    active.raw_items.clear();
-                                }
-                                None => {
-                                    active.error = None;
-                                    active.loaded = true;
-                                    active.raw_items = outcome.items;
-                                    active.variables = outcome.variables;
-                                }
-                            }
-                        }
-                    }
-                    refresh = true;
+                    self.apply_extension_outcome(ctx, &extension_id, &command_id, outcome);
                 }
-                WfEvent::Action { outcome } => {
-                    self.apply_chain_outcome(ctx, outcome);
-                }
-            }
-        }
-        if refresh && !self.in_settings {
-            self.update_results(ctx);
-        }
-    }
-
-    fn poll_pending_filter(&mut self, ctx: &Context) {
-        let ready = self.pending_filter.as_ref().is_some_and(|pending| {
-            !pending.spawned && pending.due.is_none_or(|due| Instant::now() >= due)
-        });
-        if ready {
-            self.spawn_pending_filter(ctx);
-        }
-    }
-
-    fn spawn_pending_filter(&mut self, ctx: &Context) {
-        let Some(pending) = self.pending_filter.as_mut() else {
-            return;
-        };
-        if pending.spawned {
-            return;
-        }
-        pending.spawned = true;
-        let request_id = pending.request_id;
-        let workflow_id = pending.workflow_id.clone();
-        let node_id = pending.node_id.clone();
-        let query = pending.query.clone();
-        let keyword = pending.keyword.clone();
-        let variables = pending.variables.clone();
-        let Some(workflow) = self.workflows.by_id(&workflow_id).cloned() else {
-            self.current_request_id = 0;
-            self.pending_filter = None;
-            if let Some(active) = self.active_workflow.as_mut() {
-                active.waiting = false;
-                active.error = Some(format!("Workflow `{workflow_id}` is no longer installed"));
-            }
-            return;
-        };
-        let tx = self.wf_tx.clone();
-        let worker_ctx = ctx.clone();
-        let spawn_result = std::thread::Builder::new()
-            .name("kestrel-workflow-filter".into())
-            .spawn(move || {
-                let _ = keyword;
-                let outcome = engine::run_script_filter(&workflow, &node_id, &query, &variables);
-                let _ = tx.send(WfEvent::Filter {
-                    request_id,
-                    workflow_id: workflow.id.clone(),
-                    node_id,
-                    outcome,
-                });
-                worker_ctx.request_repaint();
-            });
-        if let Err(error) = spawn_result {
-            self.pending_filter = None;
-            self.current_request_id = 0;
-            if let Some(active) = self.active_workflow.as_mut() {
-                active.waiting = false;
-                active.error = Some(format!("Could not start the workflow worker: {error}"));
             }
         }
     }
@@ -805,21 +652,15 @@ impl KestrelApp {
     // Search orchestration
     // -----------------------------------------------------------------------
 
-    fn update_results(&mut self, ctx: &Context) {
+    fn update_results(&mut self, _ctx: &Context) {
         let started = Instant::now();
         let query = self.query.clone();
-        let workflow_match = self
-            .workflows
-            .match_trigger(&query)
-            .map(|(workflow, trigger, rest)| (workflow.clone(), trigger.clone(), rest));
-        if let Some((workflow, trigger, rest)) = workflow_match {
-            self.results_for_workflow(ctx, &workflow, &trigger, &rest);
+        if let Some(result) =
+            search::extension_search(&query, &self.extensions, self.config.max_results)
+        {
+            self.section = result.section;
+            self.set_results(result.items);
         } else {
-            if self.pending_filter.is_some() {
-                self.pending_filter = None;
-                self.current_request_id = 0;
-            }
-            self.active_workflow = None;
             let result = core_search(
                 &query,
                 &self.config,
@@ -842,296 +683,17 @@ impl KestrelApp {
         }
     }
 
-    fn results_for_workflow(
-        &mut self,
-        ctx: &Context,
-        workflow: &Workflow,
-        trigger: &crate::workflows::model::Trigger,
-        rest: &str,
-    ) {
-        let keyword = trigger.keyword.clone();
-        let section = format!("Workflow · {}", workflow.name);
-        let Some(object) = workflow.object(&trigger.target).cloned() else {
-            self.section = section;
-            self.set_results(vec![workflow_error_item(
-                &workflow.name,
-                "The workflow trigger points to a missing object",
-            )]);
-            return;
-        };
-        let Object::ScriptFilter(filter) = object else {
-            if self.pending_filter.is_some() {
-                self.pending_filter = None;
-                self.current_request_id = 0;
-            }
-            let args = if rest.is_empty() {
-                Vec::new()
-            } else {
-                vec![rest.to_string()]
-            };
-            let title = if trigger.title.trim().is_empty() {
-                workflow.name.clone()
-            } else {
-                trigger.title.clone()
-            };
-            let subtitle = if trigger.subtitle.trim().is_empty() {
-                format!("Workflow · {} · press Enter to run", workflow.name)
-            } else {
-                format!("{} · Press Enter to run", trigger.subtitle)
-            };
-            let mut item = LauncherItem::new(
-                format!("workflow:{}:{}:trigger", workflow.id, trigger.target),
-                title,
-                subtitle,
-                ItemKind::Workflow,
-                Action::WorkflowTrigger {
-                    workflow_id: workflow.id.clone(),
-                    target: trigger.target.clone(),
-                    args,
-                },
-            )
-            .with_badge(workflow.name.clone());
-            item.score = 100.0;
-            self.active_workflow = None;
-            self.section = section;
-            self.set_results(vec![item]);
-            return;
-        };
-
-        if filter.argument == ArgumentMode::Required && rest.trim().is_empty() {
-            let mut item = LauncherItem::new(
-                format!("workflow:{}:{}:arguments", workflow.id, trigger.target),
-                "Type an argument…",
-                format!("Workflow · {}", workflow.name),
-                ItemKind::Workflow,
-                Action::Autocomplete(format!("{} ", keyword)),
-            )
-            .with_badge(workflow.name.clone());
-            item.valid = false;
-            self.active_workflow = None;
-            if self.pending_filter.is_some() {
-                self.pending_filter = None;
-                self.current_request_id = 0;
-            }
-            self.section = section;
-            self.set_results(vec![item]);
-            return;
-        }
-        if filter.argument == ArgumentMode::NoArgument && !rest.is_empty() {
-            let mut item = LauncherItem::new(
-                format!("workflow:{}:{}:noarguments", workflow.id, trigger.target),
-                "This workflow takes no arguments",
-                "Clear the text after the keyword",
-                ItemKind::Info,
-                Action::None,
-            )
-            .with_badge(workflow.name.clone());
-            item.valid = false;
-            self.active_workflow = None;
-            if self.pending_filter.is_some() {
-                self.pending_filter = None;
-                self.current_request_id = 0;
-            }
-            self.section = section;
-            self.set_results(vec![item]);
-            return;
-        }
-
-        let same_active = self
-            .active_workflow
-            .as_ref()
-            .is_some_and(|active| active.matches(&workflow.id, &trigger.target));
-        if !same_active {
-            self.active_workflow =
-                Some(ActiveWorkflow::new(&workflow.id, &trigger.target, &keyword));
-        }
-
-        let mut schedule_query: Option<String> = None;
-        let mut schedule_variables: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(active) = self.active_workflow.as_mut() {
-            active.keyword = keyword.clone();
-            active.typed = rest.to_string();
-            if filter.filter_results {
-                if active.waiting {
-                    // The script runs once, then every keystroke filters locally.
-                } else if active.error.is_some() {
-                    if active.attempted_query != rest {
-                        active.waiting = true;
-                        active.loaded = false;
-                        active.error = None;
-                        active.raw_items.clear();
-                        active.attempted_query = rest.to_string();
-                        schedule_query = Some(rest.to_string());
-                    }
-                } else if !active.loaded {
-                    active.waiting = true;
-                    active.error = None;
-                    active.attempted_query = rest.to_string();
-                    schedule_query = Some(rest.to_string());
-                }
-            } else if active.waiting {
-                if active.attempted_query != rest {
-                    active.attempted_query = rest.to_string();
-                    schedule_query = Some(rest.to_string());
-                }
-            } else if active.error.is_some() {
-                if active.attempted_query != rest {
-                    active.waiting = true;
-                    active.error = None;
-                    active.attempted_query = rest.to_string();
-                    schedule_query = Some(rest.to_string());
-                }
-            } else if !active.loaded || active.attempted_query != rest {
-                active.waiting = true;
-                active.error = None;
-                active.attempted_query = rest.to_string();
-                schedule_query = Some(rest.to_string());
-            }
-            if schedule_query.is_some() {
-                schedule_variables = active.variables.clone();
-            }
-        }
-        if let Some(schedule_query) = schedule_query {
-            self.schedule_filter(
-                ctx,
-                workflow,
-                &trigger.target,
-                &keyword,
-                schedule_query,
-                filter.queue_delay_ms,
-                schedule_variables,
-            );
-        }
-
-        let items = self.render_active_workflow(workflow, trigger, &filter, rest);
-        self.section = section;
-        self.set_results(items);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn schedule_filter(
-        &mut self,
-        ctx: &Context,
-        workflow: &Workflow,
-        node_id: &str,
-        keyword: &str,
-        query: String,
-        delay_ms: u64,
-        variables: BTreeMap<String, String>,
-    ) {
-        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        let request_id = self.next_request_id;
-        self.current_request_id = request_id;
-        let delay = delay_ms.min(2_000);
-        self.pending_filter = Some(PendingFilter {
-            request_id,
-            workflow_id: workflow.id.clone(),
-            node_id: node_id.to_string(),
-            keyword: keyword.to_string(),
-            query,
-            due: (delay > 0).then(|| Instant::now() + Duration::from_millis(delay)),
-            spawned: false,
-            variables,
-        });
-        if delay == 0 {
-            self.spawn_pending_filter(ctx);
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(delay));
+    fn append_extension_log(&mut self, line: String) {
+        self.extension_logs.push(line);
+        if self.extension_logs.len() > MAX_EXTENSION_LOGS {
+            let excess = self.extension_logs.len() - MAX_EXTENSION_LOGS;
+            self.extension_logs.drain(0..excess);
         }
     }
 
-    fn render_active_workflow(
-        &self,
-        workflow: &Workflow,
-        trigger: &crate::workflows::model::Trigger,
-        filter: &ScriptFilter,
-        rest: &str,
-    ) -> Vec<LauncherItem> {
-        let Some(active) = self.active_workflow.as_ref() else {
-            return vec![search::workflow_placeholder(
-                workflow,
-                &trigger.target,
-                rest,
-                false,
-            )];
-        };
-        if let Some(error) = &active.error {
-            return vec![workflow_error_item(&workflow.name, error)];
-        }
-        let mut items = Vec::new();
-        if !active.loaded {
-            return vec![search::workflow_placeholder(
-                workflow,
-                &trigger.target,
-                rest,
-                active.waiting,
-            )];
-        }
-        if filter.filter_results {
-            let matches = search::filter_workflow_items(&active.raw_items, rest);
-            for (score, result) in matches.into_iter().take(self.config.max_results) {
-                items.push(search::workflow_result_item(
-                    workflow,
-                    &trigger.target,
-                    result,
-                    &active.variables,
-                    score,
-                ));
-            }
-            if items.is_empty() {
-                let mut item = LauncherItem::new(
-                    format!("workflow:{}:{}:nomatch", workflow.id, trigger.target),
-                    "No matching results",
-                    format!("Workflow · {}", workflow.name),
-                    ItemKind::Info,
-                    Action::None,
-                )
-                .with_badge(workflow.name.clone());
-                item.valid = false;
-                items.push(item);
-            }
-        } else {
-            for (index, result) in active
-                .raw_items
-                .iter()
-                .take(self.config.max_results)
-                .enumerate()
-            {
-                items.push(search::workflow_result_item(
-                    workflow,
-                    &trigger.target,
-                    result,
-                    &active.variables,
-                    10_000.0 - index as f32,
-                ));
-            }
-            if items.is_empty() {
-                let mut item = LauncherItem::new(
-                    format!("workflow:{}:{}:empty", workflow.id, trigger.target),
-                    "No results",
-                    format!("Workflow · {} returned no items", workflow.name),
-                    ItemKind::Info,
-                    Action::None,
-                )
-                .with_badge(workflow.name.clone());
-                item.valid = false;
-                items.push(item);
-            }
-        }
-        items
-    }
-
-    fn append_workflow_log(&mut self, line: String) {
-        self.workflow_logs.push(line);
-        if self.workflow_logs.len() > MAX_WORKFLOW_LOGS {
-            let excess = self.workflow_logs.len() - MAX_WORKFLOW_LOGS;
-            self.workflow_logs.drain(0..excess);
-        }
-    }
-
-    fn append_workflow_logs(&mut self, label: &str, logs: &[String]) {
+    fn append_extension_logs(&mut self, label: &str, logs: &[String]) {
         for line in logs {
-            self.append_workflow_log(format!("[{label}] {line}"));
+            self.append_extension_log(format!("[{label}] {line}"));
         }
     }
 
@@ -1139,12 +701,23 @@ impl KestrelApp {
     // Actions
     // -----------------------------------------------------------------------
 
-    fn apply_chain_outcome(&mut self, ctx: &Context, outcome: ChainOutcome) {
+    fn apply_extension_outcome(
+        &mut self,
+        ctx: &Context,
+        extension_id: &str,
+        command_id: &str,
+        outcome: RunOutcome,
+    ) {
         self.pending_action = None;
+        let label = self
+            .extensions
+            .by_id(extension_id)
+            .map(|extension| format!("{}:{command_id}", extension.name))
+            .unwrap_or_else(|| format!("{extension_id}:{command_id}"));
+        self.append_extension_logs(&label, &outcome.logs);
         let mut errors = outcome.errors.clone();
-        self.append_workflow_logs("action", &outcome.logs);
         for error in &errors {
-            self.append_workflow_log(format!("[action] error: {error}"));
+            self.append_extension_log(format!("[{label}] error: {error}"));
         }
         let mut did_terminal = false;
         let mut did_notify = false;
@@ -1154,12 +727,38 @@ impl KestrelApp {
                     Ok(()) => did_terminal = true,
                     Err(error) => errors.push(error),
                 },
-                Effect::OpenPath(path) => match open::open_path(&expand_tilde(&path)) {
+                Effect::OpenPath(path) => {
+                    match open::open_path(&expand_tilde(&path.to_string_lossy())) {
+                        Ok(()) => did_terminal = true,
+                        Err(error) => errors.push(error),
+                    }
+                }
+                Effect::Copy(text) => match self.copy_to_clipboard(&text) {
                     Ok(()) => did_terminal = true,
                     Err(error) => errors.push(error),
                 },
-                Effect::Copy(text) => match self.copy_to_clipboard(&text) {
-                    Ok(()) => did_terminal = true,
+                Effect::LaunchApp {
+                    app,
+                    program,
+                    args,
+                    cwd,
+                } => match engine::resolve_launch(
+                    app.as_deref(),
+                    program.as_deref(),
+                    &args,
+                    cwd.as_deref(),
+                    &self.apps,
+                ) {
+                    Ok(engine::LaunchTarget::Launch { program, args, cwd }) => {
+                        match open::launch(&program, &args, cwd.as_deref()) {
+                            Ok(()) => did_terminal = true,
+                            Err(error) => errors.push(error),
+                        }
+                    }
+                    Ok(engine::LaunchTarget::OpenPath(path)) => match open::open_path(&path) {
+                        Ok(()) => did_terminal = true,
+                        Err(error) => errors.push(error),
+                    },
                     Err(error) => errors.push(error),
                 },
                 Effect::Notify { title, text } => {
@@ -1177,9 +776,16 @@ impl KestrelApp {
         }
         if !errors.is_empty() {
             let message = errors.join(" · ");
-            self.append_workflow_log(format!("[action] failed: {message}"));
+            self.append_extension_log(format!("[{label}] failed: {message}"));
             self.show_toast(ToastKind::Error, message);
             return;
+        }
+        if let Some(message) = outcome.message.filter(|message| !message.trim().is_empty()) {
+            self.append_extension_log(format!("[{label}] {message}"));
+            if !did_terminal && !did_notify {
+                self.show_toast(ToastKind::Info, message);
+                did_notify = true;
+            }
         }
         if did_terminal {
             self.hide_window(ctx);
@@ -1189,45 +795,64 @@ impl KestrelApp {
         } else {
             self.show_toast(
                 ToastKind::Warning,
-                "The workflow finished without producing an action",
+                "The extension finished without producing an action",
             );
         }
     }
 
-    fn start_workflow_action(
+    fn start_extension_command(
         &mut self,
         ctx: &Context,
-        workflow_id: &str,
-        start: &str,
-        args: Vec<String>,
-        variables: BTreeMap<String, String>,
+        extension_id: &str,
+        command_id: &str,
+        args: String,
+        keyword: String,
     ) {
         if self.pending_action.is_some() {
+            self.show_toast(ToastKind::Warning, "An extension action is already running");
             return;
         }
-        let Some(workflow) = self.workflows.by_id(workflow_id).cloned() else {
-            self.show_toast(ToastKind::Error, "The workflow is no longer installed");
+        let Some(extension) = self.extensions.by_id(extension_id).cloned() else {
+            self.show_toast(ToastKind::Error, "The extension is no longer installed");
             return;
         };
-        self.pending_action = Some("Running workflow action…".to_string());
-        let tx = self.wf_tx.clone();
-        let worker_ctx = ctx.clone();
-        let start = start.to_string();
-        let spawn_result = std::thread::Builder::new()
-            .name("kestrel-workflow-action".into())
-            .spawn(move || {
-                let outcome = engine::run_action_chain(&workflow, &start, &args, &variables);
-                let _ = tx.send(WfEvent::Action { outcome });
-                worker_ctx.request_repaint();
-            });
-        if let Err(error) = spawn_result {
-            self.pending_action = None;
-            self.show_toast(
-                ToastKind::Error,
-                format!("Could not start the workflow worker: {error}"),
-            );
+        if !self.extensions.is_enabled(&extension.id) {
+            self.show_toast(ToastKind::Warning, "The extension is disabled");
+            return;
         }
-        ctx.request_repaint();
+        let Some(command) = extension.command(command_id).cloned() else {
+            self.show_toast(ToastKind::Error, "The extension command no longer exists");
+            return;
+        };
+        if command.handler.is_some() {
+            let ext_id = extension.id.clone();
+            let cmd_id = command.id.clone();
+            self.pending_action = Some(format!("Running {}…", command.name));
+            let tx = self.ext_tx.clone();
+            let worker_ctx = ctx.clone();
+            let spawn_result = std::thread::Builder::new()
+                .name("kestrel-extension".into())
+                .spawn(move || {
+                    let outcome = engine::run_command(&extension, &command, &args, &keyword);
+                    let _ = tx.send(ExtEvent::Action {
+                        extension_id: ext_id,
+                        command_id: cmd_id,
+                        outcome,
+                    });
+                    worker_ctx.request_repaint();
+                });
+            if let Err(error) = spawn_result {
+                self.pending_action = None;
+                self.show_toast(
+                    ToastKind::Error,
+                    format!("Could not start the extension worker: {error}"),
+                );
+            }
+            ctx.request_repaint();
+        } else {
+            let outcome = engine::run_command(&extension, &command, &args, &keyword);
+            self.apply_extension_outcome(ctx, &extension.id, &command.id, outcome);
+        }
     }
 
     fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
@@ -1255,46 +880,17 @@ impl KestrelApp {
             Action::Autocomplete(text) => {
                 self.set_query(ctx, &text);
             }
-            Action::WorkflowResult(selection) => {
-                if !item.valid || !selection.valid {
-                    if let Some(autocomplete) = selection.autocomplete.as_ref() {
-                        let keyword = self
-                            .active_workflow
-                            .as_ref()
-                            .map(|active| active.keyword.clone())
-                            .unwrap_or_default();
-                        let query = if keyword.is_empty() {
-                            autocomplete.clone()
-                        } else {
-                            format!("{keyword} {autocomplete}")
-                        };
-                        self.set_query(ctx, &query);
-                    }
+            Action::ExtensionCommand {
+                extension_id,
+                command_id,
+                args,
+                keyword,
+            } => {
+                if !item.valid {
                     return;
                 }
-                let Some(next) = selection.next.clone() else {
-                    self.show_toast(
-                        ToastKind::Error,
-                        format!("No action is connected to this {} item", "workflow"),
-                    );
-                    return;
-                };
                 self.record_usage(&item.id);
-                self.start_workflow_action(
-                    ctx,
-                    &selection.workflow_id,
-                    &next,
-                    selection.args,
-                    selection.variables,
-                );
-            }
-            Action::WorkflowTrigger {
-                workflow_id,
-                target,
-                args,
-            } => {
-                self.record_usage(&item.id);
-                self.start_workflow_action(ctx, &workflow_id, &target, args, BTreeMap::new());
+                self.start_extension_command(ctx, &extension_id, &command_id, args, keyword);
             }
             Action::Settings(tab) => {
                 self.open_settings(ctx, tab.unwrap_or(SettingsTab::General));
@@ -1368,11 +964,11 @@ impl KestrelApp {
                 self.show_toast(ToastKind::Info, "Rebuilding the file index…");
                 self.update_results(ctx);
             }
-            Action::ReloadWorkflows => {
+            Action::ReloadExtensions => {
                 self.reload_all(ctx);
                 self.show_toast(
                     ToastKind::Success,
-                    "Reloaded configuration, apps and workflows",
+                    "Reloaded configuration, apps and extensions",
                 );
             }
             Action::Hide => {
@@ -1428,21 +1024,6 @@ impl KestrelApp {
         };
         match item.action {
             Action::Autocomplete(text) => self.set_query(ctx, &text),
-            Action::WorkflowResult(selection) => {
-                if let Some(autocomplete) = selection.autocomplete {
-                    let keyword = self
-                        .active_workflow
-                        .as_ref()
-                        .map(|active| active.keyword.clone())
-                        .unwrap_or_default();
-                    let query = if keyword.is_empty() {
-                        autocomplete
-                    } else {
-                        format!("{keyword} {autocomplete}")
-                    };
-                    self.set_query(ctx, &query);
-                }
-            }
             _ => {}
         }
     }
@@ -1453,6 +1034,12 @@ impl KestrelApp {
         self.scroll_to_selected = false;
         self.input_focus_pending = true;
         self.update_results(ctx);
+        self.sync_launcher_size(ctx);
+    }
+
+    fn open_clipboard_history(&mut self, ctx: &Context) {
+        let query = format!("{} ", self.config.clipboard_keyword.trim());
+        self.set_query(ctx, &query);
     }
 
     fn reload_all(&mut self, ctx: &Context) {
@@ -1471,33 +1058,34 @@ impl KestrelApp {
             }
         }
         self.apps = apps::scan_applications();
-        self.workflows.reload();
+        self.extensions.reload();
         self.icon_cache.clear();
         self.icon_failed.clear();
-        self.active_workflow = None;
-        self.pending_filter = None;
-        self.current_request_id = 0;
         self.confirm_remove = None;
         if !self.in_settings {
             self.update_results(ctx);
         }
     }
 
-    fn import_workflow(&mut self) {
-        let input = self.workflow_import_path.trim();
-        if input.is_empty() {
+    fn install_preset_extension(&mut self, preset_id: &str) {
+        let Some(preset) = presets::builtin_presets()
+            .iter()
+            .find(|preset| preset.id == preset_id)
+        else {
             self.settings_message = Some(SettingsMessage {
-                text: "Enter the path of an .alfredworkflow file to import".into(),
+                text: format!("Unknown preset `{preset_id}`"),
                 error: true,
             });
             return;
-        }
-        let path = expand_tilde(input);
-        let result = importer::import_alfred_workflow(&path, &paths::workflows_dir());
-        match result {
-            Ok(report) => {
-                self.after_import(report);
-                self.workflow_import_path.clear();
+        };
+        match self.extensions.install_manifest(preset.manifest(), true) {
+            Ok(_) => {
+                self.icon_cache.clear();
+                self.icon_failed.clear();
+                self.settings_message = Some(SettingsMessage {
+                    text: format!("Installed preset “{}”", preset.name),
+                    error: false,
+                });
             }
             Err(error) => {
                 self.settings_message = Some(SettingsMessage {
@@ -1508,36 +1096,63 @@ impl KestrelApp {
         }
     }
 
-    fn after_import(&mut self, report: ImportReport) {
-        self.workflows.reload();
-        if report.disabled {
-            let _ = self.workflows.set_enabled(&report.workflow.id, false);
+    fn install_extension_from_json(&mut self) {
+        let input = self.extension_json_input.trim();
+        if input.is_empty() {
+            self.settings_message = Some(SettingsMessage {
+                text: "Paste an extension.json document first".into(),
+                error: true,
+            });
+            return;
         }
-        self.icon_cache.clear();
-        self.icon_failed.clear();
-        self.active_workflow = None;
-        self.pending_filter = None;
-        self.current_request_id = 0;
-        self.confirm_remove = None;
-        let mut message = format!(
-            "Imported “{}” · {} trigger{} · {} file{}",
-            report.workflow.name,
-            report.workflow.triggers.len(),
-            if report.workflow.triggers.len() == 1 {
-                ""
-            } else {
-                "s"
-            },
-            report.files,
-            if report.files == 1 { "" } else { "s" }
-        );
-        if !report.unsupported.is_empty() {
-            message.push_str(&format!(". Skipped: {}", report.unsupported.join(", ")));
+        let extension: Extension = match serde_json::from_str(input) {
+            Ok(extension) => extension,
+            Err(error) => {
+                self.settings_message = Some(SettingsMessage {
+                    text: format!("Invalid extension.json: {error}"),
+                    error: true,
+                });
+                return;
+            }
+        };
+        let name = extension.name.clone();
+        match self.extensions.install_manifest(extension, false) {
+            Ok(_) => {
+                self.extension_json_input.clear();
+                self.icon_cache.clear();
+                self.icon_failed.clear();
+                self.settings_message = Some(SettingsMessage {
+                    text: format!(
+                        "Installed “{name}” (disabled). Review the permissions and enable it when ready."
+                    ),
+                    error: false,
+                });
+            }
+            Err(error) => {
+                self.settings_message = Some(SettingsMessage {
+                    text: error,
+                    error: true,
+                });
+            }
         }
-        self.settings_message = Some(SettingsMessage {
-            text: message,
-            error: false,
-        });
+    }
+
+    fn copy_extension_ai_prompt(&mut self) {
+        let prompt = extension_ai_prompt();
+        match self.copy_to_clipboard(&prompt) {
+            Ok(()) => {
+                self.settings_message = Some(SettingsMessage {
+                    text: "Copied the extension format prompt. Paste it into any AI chat, then paste the returned extension.json below.".into(),
+                    error: false,
+                });
+            }
+            Err(error) => {
+                self.settings_message = Some(SettingsMessage {
+                    text: error,
+                    error: true,
+                });
+            }
+        }
     }
 
     fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
@@ -1605,9 +1220,6 @@ impl KestrelApp {
         self.results.clear();
         self.selected = 0;
         self.section.clear();
-        self.active_workflow = None;
-        self.pending_filter = None;
-        self.current_request_id = 0;
         self.auto_hide_at = None;
         self.input_focus_pending = false;
     }
@@ -1619,9 +1231,6 @@ impl KestrelApp {
         self.compact_window = true;
         self.query.clear();
         self.selected = 0;
-        self.active_workflow = None;
-        self.pending_filter = None;
-        self.current_request_id = 0;
         self.auto_hide_at = None;
         self.last_show_at = Instant::now();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -1710,11 +1319,8 @@ impl KestrelApp {
         self.confirm_remove = None;
         self.settings_hotkey = self.config.hotkey.clone();
         self.settings_roots = self.config.file_roots.join("\n");
-        self.workflow_import_path.clear();
+        self.extension_json_input.clear();
         self.query.clear();
-        self.active_workflow = None;
-        self.pending_filter = None;
-        self.current_request_id = 0;
         self.input_focus_pending = false;
         self.auto_hide_at = None;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(SETTINGS_SIZE));
@@ -1790,6 +1396,10 @@ impl KestrelApp {
             // their key event before the plain-key checks.
             let quit = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q);
             let settings = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma);
+            let clipboard = input.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::V,
+            );
             let escape = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let copy = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
                 || input.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
@@ -1803,6 +1413,7 @@ impl KestrelApp {
             KeyActions {
                 quit,
                 settings,
+                clipboard,
                 escape,
                 copy,
                 reveal,
@@ -1816,6 +1427,7 @@ impl KestrelApp {
         });
         if actions.quit
             || actions.settings
+            || actions.clipboard
             || actions.escape
             || actions.copy
             || actions.reveal
@@ -1835,6 +1447,10 @@ impl KestrelApp {
         }
         if actions.settings {
             self.open_settings(ctx, SettingsTab::General);
+            return;
+        }
+        if actions.clipboard {
+            self.open_clipboard_history(ctx);
             return;
         }
         if actions.escape {
@@ -1943,7 +1559,7 @@ impl KestrelApp {
                             .font(egui::FontId::proportional(25.0))
                             .text_color(theme.text)
                             .hint_text(
-                                RichText::new("Search apps, files and workflows…")
+                                RichText::new("Search apps, files and extensions…")
                                     .color(theme.faint),
                             )
                             .desired_width(f32::INFINITY)
@@ -1952,6 +1568,16 @@ impl KestrelApp {
                     let query_changed = self.query != before;
                     if self.input_focus_pending {
                         response.request_focus();
+                        let id = Id::new("kestrel_search");
+                        if let Some(mut state) =
+                            egui::widgets::text_edit::TextEditState::load(ctx, id)
+                        {
+                            let end = egui::text::CCursor::new(self.query.chars().count());
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            state.store(ctx, id);
+                        }
                         self.input_focus_pending = false;
                     }
                     if query_changed {
@@ -2317,14 +1943,8 @@ impl KestrelApp {
     }
 
     fn footer_status(&self) -> (String, bool) {
-        if self.pending_action.is_some()
-            || self.pending_filter.is_some()
-            || self
-                .active_workflow
-                .as_ref()
-                .is_some_and(|active| active.waiting)
-        {
-            return ("Workflow running".into(), true);
+        if self.pending_action.is_some() {
+            return ("Extension running".into(), true);
         }
         if !self.config.file_index_enabled {
             return ("File index off".into(), false);
@@ -2648,8 +2268,10 @@ impl KestrelApp {
                                                             }
                                                             SettingsTab::Clipboard => self
                                                                 .settings_clipboard(ui, ctx, theme),
-                                                            SettingsTab::Workflows => self
-                                                                .settings_workflows(ui, ctx, theme),
+                                                            SettingsTab::Extensions => self
+                                                                .settings_extensions(
+                                                                    ui, ctx, theme,
+                                                                ),
                                                             SettingsTab::About => {
                                                                 self.settings_about(ui, ctx, theme)
                                                             }
@@ -2790,22 +2412,22 @@ impl KestrelApp {
         }
 
         let apps_count = self.apps.len();
-        let workflow_count = self.workflows.workflows.len();
-        let trigger_count = self.workflows.trigger_count();
+        let extension_count = self.extensions.extensions.len();
+        let command_count = self.extensions.command_count();
         let files_ready = self.files.ready;
         let files_count = self.files.entries.len();
         let files_indexing = self.file_indexing;
         let config_path = paths::config_file().display().to_string();
         let data_path = paths::data_dir().display().to_string();
         let mut refresh_apps = false;
-        let mut reload_workflows = false;
+        let mut reload_extensions = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Status");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 settings_stat(ui, theme, "Applications", &format_count(apps_count));
-                settings_stat(ui, theme, "Workflows", &format_count(workflow_count));
-                settings_stat(ui, theme, "Triggers", &format_count(trigger_count));
+                settings_stat(ui, theme, "Extensions", &format_count(extension_count));
+                settings_stat(ui, theme, "Commands", &format_count(command_count));
                 settings_stat(ui, theme, "Files indexed", &format_count(files_count));
             });
             ui.add_space(8.0);
@@ -2839,10 +2461,10 @@ impl KestrelApp {
                     refresh_apps = true;
                 }
                 if ui
-                    .add(Button::new("Reload workflows").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .add(Button::new("Reload extensions").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
                     .clicked()
                 {
-                    reload_workflows = true;
+                    reload_extensions = true;
                 }
             });
         });
@@ -2853,12 +2475,12 @@ impl KestrelApp {
                 error: false,
             });
         }
-        if reload_workflows {
-            self.workflows.reload();
+        if reload_extensions {
+            self.extensions.reload();
             self.icon_cache.clear();
             self.icon_failed.clear();
             self.settings_message = Some(SettingsMessage {
-                text: format!("Reloaded {} workflows", self.workflows.workflows.len()),
+                text: format!("Reloaded {} extensions", self.extensions.extensions.len()),
                 error: false,
             });
         }
@@ -3172,9 +2794,10 @@ impl KestrelApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} clips stored · enter `{}` in the launcher to browse",
+                        "{} clips stored · enter `{}` or press {} in the launcher",
                         self.clipboard.items.len(),
-                        self.config.clipboard_keyword
+                        self.config.clipboard_keyword,
+                        clipboard_shortcut_label()
                     ))
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
@@ -3292,53 +2915,131 @@ impl KestrelApp {
         }
     }
 
-    fn settings_workflows(&mut self, ui: &mut Ui, _ctx: &Context, theme: &Theme) {
-        let mut import_clicked = false;
+    fn settings_extensions(&mut self, ui: &mut Ui, _ctx: &Context, theme: &Theme) {
+        let presets_snapshot = presets::builtin_presets();
+        let installed_ids: Vec<String> = self
+            .extensions
+            .extensions
+            .iter()
+            .map(|extension| extension.id.clone())
+            .collect();
+        let app_names: Vec<String> = self.apps.iter().map(|app| app.name_lower.clone()).collect();
+        let mut install_preset: Option<String> = None;
         settings_card(ui, theme, |ui| {
-            settings_heading(ui, theme, "Import a workflow");
+            settings_heading(ui, theme, "Presets");
             settings_hint(
                 ui,
                 theme,
-                "Paste the path of an .alfredworkflow file. Keyword triggers, Script Filters, shell actions, Open URL, clipboard and notification objects are translated; AppleScript, GUI objects and hotkeys are reported as unsupported.",
+                "One-click AI website shortcuts and local agent launchers. Installed presets become regular extensions that can be removed or edited.",
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                for preset in presets_snapshot {
+                    let installed = installed_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(preset.id));
+                    let app_missing = preset.app_name().is_some_and(|name| {
+                        !app_names
+                            .iter()
+                            .any(|app| app.eq_ignore_ascii_case(&name.to_lowercase()))
+                    });
+                    let label = if installed {
+                        format!("{} ✓", preset.name)
+                    } else {
+                        format!("Add {}", preset.name)
+                    };
+                    let response = ui
+                        .add_enabled(
+                            !installed && !app_missing,
+                            Button::new(label).min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                        )
+                        .on_hover_text(if app_missing {
+                            format!(
+                                "{} was not detected among installed applications",
+                                preset.name
+                            )
+                        } else if installed {
+                            format!("{} is already installed", preset.name)
+                        } else {
+                            preset.description.to_string()
+                        });
+                    if response.clicked() {
+                        install_preset = Some(preset.id.to_string());
+                    }
+                }
+            });
+        });
+        if let Some(preset_id) = install_preset {
+            self.install_preset_extension(&preset_id);
+        }
+
+        let mut copy_prompt = false;
+        let mut install_json = false;
+        let mut clear_json = false;
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Create with AI");
+            settings_hint(
+                ui,
+                theme,
+                "Copy the format prompt into any AI chat, then paste the returned extension.json here. Kestrel validates the manifest locally and installs it disabled so you can review permissions before enabling it.",
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                ui.add_sized(
-                    [400.0, CONTROL_HEIGHT],
-                    TextEdit::singleline(&mut self.workflow_import_path)
-                        .id(Id::new("workflow_import_path"))
-                        .margin(Margin::symmetric(10, 4))
-                        .vertical_align(Align::Center)
-                        .hint_text("/path/to/MyWorkflow.alfredworkflow"),
-                );
                 if ui
-                    .add(
-                        Button::new(RichText::new("Import").color(theme.on_accent))
-                            .fill(theme.accent)
-                            .stroke(Stroke::new(1.0_f32, theme.accent_border))
-                            .min_size(Vec2::new(84.0, CONTROL_HEIGHT)),
-                    )
+                    .add(Button::new("Copy AI prompt").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
                     .clicked()
                 {
-                    import_clicked = true;
+                    copy_prompt = true;
+                }
+                if ui
+                    .add(Button::new("Clear").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .clicked()
+                {
+                    clear_json = true;
                 }
             });
-            settings_hint(
-                ui,
-                theme,
-                &format!(
-                    "Installed plugins live in {}",
-                    paths::workflows_dir().display()
-                ),
-            );
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .id_salt("extension_json_input")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut self.extension_json_input)
+                            .id(Id::new("extension_json_input"))
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(10, 8))
+                            .hint_text("Paste extension.json here"),
+                    );
+                });
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    Button::new(RichText::new("Validate & install").color(theme.on_accent))
+                        .fill(theme.accent)
+                        .stroke(Stroke::new(1.0_f32, theme.accent_border))
+                        .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                )
+                .clicked()
+            {
+                install_json = true;
+            }
         });
-        if import_clicked {
-            self.import_workflow();
+        if copy_prompt {
+            self.copy_extension_ai_prompt();
+        }
+        if clear_json {
+            self.extension_json_input.clear();
+        }
+        if install_json {
+            self.install_extension_from_json();
         }
 
-        if !self.workflows.errors.is_empty() {
-            let errors = self.workflows.errors.clone();
+        if !self.extensions.errors.is_empty() {
+            let errors = self.extensions.errors.clone();
             settings_card(ui, theme, |ui| {
                 settings_heading(ui, theme, "Loader messages");
                 for error in errors.iter().take(6) {
@@ -3354,7 +3055,7 @@ impl KestrelApp {
             });
         }
 
-        let snapshot = self.workflows.workflows.clone();
+        let snapshot = self.extensions.extensions.clone();
         let confirm_id = self.confirm_remove.clone();
         let mut toggle: Option<(String, bool)> = None;
         let mut reveal: Option<PathBuf> = None;
@@ -3362,38 +3063,56 @@ impl KestrelApp {
         let mut next_confirm: Option<String> = confirm_id.clone();
         if snapshot.is_empty() {
             settings_card(ui, theme, |ui| {
-                settings_heading(ui, theme, "No workflows installed yet");
+                settings_heading(ui, theme, "No extensions installed yet");
                 settings_hint(
                     ui,
                     theme,
-                    "Import an .alfredworkflow package above. A native workflow is a folder containing workflow.json; see examples/workflows in the source repository.",
+                    &format!(
+                        "Add a preset above, or paste an extension.json generated by AI. Extensions live in {}",
+                        paths::extensions_dir().display()
+                    ),
                 );
             });
         }
-        for workflow in &snapshot {
-            let enabled = self.workflows.is_enabled(&workflow.id);
+        for extension in &snapshot {
+            let enabled = self.extensions.is_enabled(&extension.id);
             let mut enabled_local = enabled;
-            let confirming = confirm_id.as_deref() == Some(workflow.id.as_str());
-            let workflow_id = workflow.id.clone();
-            let workflow_dir = workflow.dir.clone();
-            let trigger_lines: Vec<String> = workflow
-                .triggers
+            let confirming = confirm_id.as_deref() == Some(extension.id.as_str());
+            let extension_id = extension.id.clone();
+            let extension_dir = extension.dir.clone();
+            let command_lines: Vec<String> = extension
+                .commands
                 .iter()
-                .map(|trigger| {
-                    format!(
-                        "{}  →  {}{}",
-                        trigger.keyword,
-                        trigger.target,
-                        if trigger.with_space {
-                            "  (space allowed)"
+                .map(|command| {
+                    let keywords = extension.command_keywords(command);
+                    let keyword_text = if keywords.is_empty() {
+                        "no keyword".to_string()
+                    } else {
+                        keywords.join(" / ")
+                    };
+                    let kind = if let Some(handler) = &command.handler {
+                        format!("JavaScript: {handler}")
+                    } else {
+                        let labels: Vec<&str> = command
+                            .actions
+                            .iter()
+                            .map(|action| action.kind_label())
+                            .collect();
+                        if labels.is_empty() {
+                            "no actions".to_string()
                         } else {
-                            ""
+                            labels.join(" → ")
                         }
-                    )
+                    };
+                    format!("{}  ·  {}  ·  {}", command.name, keyword_text, kind)
                 })
                 .collect();
-            let source = workflow.source.clone();
-            let warnings = workflow.warnings.clone();
+            let permission_text = if extension.permissions.is_empty() {
+                "none".to_string()
+            } else {
+                extension.permissions.join(", ")
+            };
+            let warnings = extension.warnings.clone();
             Frame::NONE
                 .fill(theme.surface)
                 .stroke(Stroke::new(1.0_f32, theme.border))
@@ -3404,40 +3123,37 @@ impl KestrelApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(&workflow.name)
+                            RichText::new(&extension.name)
                                 .font(theme::bold(15.0))
                                 .color(theme.text),
                         );
                         ui.label(
-                            RichText::new(format!("v{}", workflow.version))
+                            RichText::new(format!("v{}", extension.version))
                                 .font(egui::FontId::proportional(11.0))
                                 .color(theme.faint),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.checkbox(&mut enabled_local, "Enabled").changed() {
-                                toggle = Some((workflow_id.clone(), enabled_local));
+                                toggle = Some((extension_id.clone(), enabled_local));
                             }
                         });
                     });
                     settings_hint(
                         ui,
                         theme,
-                        &format!("id: {}  ·  {}", workflow.id, workflow.dir.display()),
+                        &format!("id: {}  ·  {}", extension.id, extension.dir.display()),
                     );
-                    if let Some(source) = &source {
-                        settings_hint(ui, theme, source);
-                    }
-                    if !workflow.description.trim().is_empty() {
+                    if !extension.description.trim().is_empty() {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(&workflow.description)
+                            RichText::new(&extension.description)
                                 .font(egui::FontId::proportional(12.5))
                                 .color(theme.muted),
                         );
                     }
-                    if !trigger_lines.is_empty() {
+                    if !command_lines.is_empty() {
                         ui.add_space(6.0);
-                        for line in &trigger_lines {
+                        for line in &command_lines {
                             ui.label(
                                 RichText::new(line)
                                     .font(egui::FontId::monospace(11.5))
@@ -3445,6 +3161,12 @@ impl KestrelApp {
                             );
                         }
                     }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Permissions: {permission_text}"))
+                            .font(egui::FontId::proportional(11.5))
+                            .color(theme.muted),
+                    );
                     if !warnings.is_empty() {
                         ui.add_space(4.0);
                         for warning in warnings.iter().take(4) {
@@ -3459,7 +3181,7 @@ impl KestrelApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         if ui.small_button("Open folder").clicked() {
-                            reveal = Some(workflow_dir.clone());
+                            reveal = Some(extension_dir.clone());
                         }
                         if confirming {
                             if ui
@@ -3470,27 +3192,24 @@ impl KestrelApp {
                                 )
                                 .clicked()
                             {
-                                remove = Some(workflow_id.clone());
+                                remove = Some(extension_id.clone());
                                 next_confirm = None;
                             }
                             if ui.small_button("Cancel").clicked() {
                                 next_confirm = None;
                             }
                         } else if ui.small_button("Remove").clicked() {
-                            next_confirm = Some(workflow_id.clone());
+                            next_confirm = Some(extension_id.clone());
                         }
                     });
                 });
         }
         self.confirm_remove = next_confirm;
         if let Some((id, enabled)) = toggle {
-            let _ = self.workflows.set_enabled(&id, enabled);
-            self.active_workflow = None;
-            self.pending_filter = None;
-            self.current_request_id = 0;
+            let _ = self.extensions.set_enabled(&id, enabled);
             self.settings_message = Some(SettingsMessage {
                 text: format!(
-                    "Workflow {id} {}",
+                    "Extension {id} {}",
                     if enabled { "enabled" } else { "disabled" }
                 ),
                 error: false,
@@ -3505,15 +3224,12 @@ impl KestrelApp {
             }
         }
         if let Some(id) = remove {
-            match self.workflows.remove(&id) {
+            match self.extensions.remove(&id) {
                 Ok(()) => {
-                    self.active_workflow = None;
-                    self.pending_filter = None;
-                    self.current_request_id = 0;
                     self.icon_cache.clear();
                     self.icon_failed.clear();
                     self.settings_message = Some(SettingsMessage {
-                        text: format!("Removed workflow {id}"),
+                        text: format!("Removed extension {id}"),
                         error: false,
                     });
                 }
@@ -3526,21 +3242,21 @@ impl KestrelApp {
             }
         }
 
-        let logs = self.workflow_logs.clone();
+        let logs = self.extension_logs.clone();
         let mut clear_logs = false;
         settings_card(ui, theme, |ui| {
-            settings_heading(ui, theme, "Debug log");
+            settings_heading(ui, theme, "Activity log");
             settings_hint(
                 ui,
                 theme,
-                "Recent Script Filter and action output. Long stderr/stdout is truncated. KESTREL_DEBUG=1 sets alfred_debug=1 for scripts.",
+                "Recent extension actions, script output and errors. Long lines are truncated.",
             );
             ui.add_space(4.0);
             if logs.is_empty() {
-                settings_hint(ui, theme, "No workflow activity yet.");
+                settings_hint(ui, theme, "No extension activity yet.");
             } else {
                 ScrollArea::vertical()
-                    .id_salt("workflow_logs")
+                    .id_salt("extension_logs")
                     .max_height(180.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -3564,12 +3280,12 @@ impl KestrelApp {
                 }
                 if ui
                     .add(
-                        Button::new("Open workflow folder")
+                        Button::new("Open extensions folder")
                             .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                     )
                     .clicked()
                 {
-                    if let Err(error) = open::open_path(&paths::workflows_dir()) {
+                    if let Err(error) = open::open_path(&paths::extensions_dir()) {
                         self.settings_message = Some(SettingsMessage {
                             text: error,
                             error: true,
@@ -3579,7 +3295,7 @@ impl KestrelApp {
             });
         });
         if clear_logs {
-            self.workflow_logs.clear();
+            self.extension_logs.clear();
         }
     }
 
@@ -3604,13 +3320,13 @@ impl KestrelApp {
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("A fast, local-first launcher for Linux, Windows and macOS. Search applications and files, calculate inline, keep clipboard history, and extend everything with workflows.")
+                RichText::new("A fast, local-first launcher for Linux, Windows and macOS. Search applications and files, calculate inline, keep clipboard history, and extend everything with extensions.")
                     .font(egui::FontId::proportional(13.0))
                     .color(theme.text),
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Built with Rust, egui/eframe (OpenGL), global-hotkey, arboard, and a small native workflow engine. No telemetry, no account, no network calls except the web searches you explicitly trigger.")
+                RichText::new("Built with Rust, egui/eframe (OpenGL), global-hotkey, arboard, and an embedded JavaScript extension runtime. No telemetry, no account, no network calls except the web searches you explicitly trigger.")
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
             );
@@ -3623,7 +3339,8 @@ impl KestrelApp {
                     ("↵", "Open the selected result"),
                     ("⌥↵", "Reveal the selected file"),
                     ("⌘↵ / ⌘C", "Copy the selected result"),
-                    ("Tab", "Complete a workflow result"),
+                    ("⌘⇧V", "Open clipboard history"),
+                    ("Tab", "Complete an autocomplete suggestion"),
                     ("⌘,", "Open settings"),
                     ("Esc", "Minimize the launcher and keep its Dock icon"),
                 ]
@@ -3636,7 +3353,8 @@ impl KestrelApp {
                     ("Enter", "Open the selected result"),
                     ("Alt+Enter", "Reveal the selected file"),
                     ("Ctrl+Enter / Ctrl+C", "Copy the selected result"),
-                    ("Tab", "Complete a workflow result"),
+                    ("Ctrl+Shift+V", "Open clipboard history"),
+                    ("Tab", "Complete an autocomplete suggestion"),
                     ("Ctrl+,", "Open settings"),
                     ("Esc", "Minimize the launcher and keep its taskbar icon"),
                 ]
@@ -3660,13 +3378,13 @@ impl KestrelApp {
             settings_hint(
                 ui,
                 theme,
-                "Type `>` for a shell command, `open`/`find` for files, `settings`, or any workflow keyword. Web prefixes such as `g`, `w`, `ddg` open a search.",
+                "Type `>` for a shell command, `open`/`find` for files, `settings`, or any extension command keyword. Web prefixes such as `g`, `w`, `ddg` open a search.",
             );
         });
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Independence and attribution");
             ui.label(
-                RichText::new("Kestrel is an independent, clean-room implementation inspired by the feature set of launcher applications. It is not affiliated with, endorsed by, or derived from the source code or visual assets of Alfred. Alfred is a trademark of Running with Crayons Ltd. Alfred workflow packages remain the work of their respective authors.")
+                RichText::new("Kestrel is an independent, clean-room implementation. It is not affiliated with, endorsed by, or derived from the source code or visual assets of other launcher applications. Installed extensions remain the work of their respective authors.")
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
             );
@@ -3707,14 +3425,7 @@ impl KestrelApp {
                 ctx.request_repaint_after(lifetime - age);
             }
         }
-        if self.pending_action.is_some()
-            || self.pending_filter.is_some()
-            || self.file_indexing
-            || self
-                .active_workflow
-                .as_ref()
-                .is_some_and(|active| active.waiting)
-        {
+        if self.pending_action.is_some() || self.file_indexing {
             ctx.request_repaint_after(Duration::from_millis(70));
         }
         if !self.in_settings
@@ -3828,7 +3539,7 @@ impl eframe::App for KestrelApp {
             self.reload_all(ctx);
             self.show_toast(
                 ToastKind::Success,
-                "Reloaded configuration, apps and workflows",
+                "Reloaded configuration, apps and extensions",
             );
         }
         if !self.positioned {
@@ -3839,8 +3550,7 @@ impl eframe::App for KestrelApp {
         }
         self.poll_file_events(ctx);
         self.poll_clipboard_events(ctx);
-        self.poll_workflow_events(ctx);
-        self.poll_pending_filter(ctx);
+        self.poll_extension_events(ctx);
         if self.in_settings {
             self.handle_settings_keys(ctx);
         } else {
@@ -4237,6 +3947,51 @@ fn choice_chip(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> egui:
     response
 }
 
+fn extension_ai_prompt() -> String {
+    r#"Create a Kestrel extension manifest. Return ONLY a single valid JSON object (no markdown fences, no explanation) compatible with Kestrel extension schema 1.
+
+Top-level fields:
+- schema: 1
+- id: lowercase dot-separated identifier, e.g. "ai.deepseek" or "tools.pdf"
+- name: display name
+- version: "1.0.0"
+- description: short description
+- keywords: optional array of extension-level keywords (for multiple commands this opens a command menu)
+- permissions: array of required permissions (only include permissions actually used)
+- commands: non-empty array of commands
+
+Command fields:
+- id: unique lowercase identifier
+- name: display name
+- description: short description
+- keywords: array of trigger keywords; can contain spaces (e.g. "pdf read")
+- input: "required" | "optional" | "none"
+- actions: array of declarative actions (preferred)
+
+Allowed actions and required permissions:
+- {"type":"copy","text":"{query}"} requires "clipboard.write"
+- {"type":"open_url","url":"https://example.com/","encode":true} requires "open_url"; use {query} as placeholder and set encode true
+- {"type":"open_path","path":"{query}"} requires "open_path"
+- {"type":"launch_app","app":"WorkBuddy AI"} requires "launch_app"; alternatively use {"type":"launch_app","program":"C:\\path\\app.exe","args":["--prompt","{query}"]}
+- {"type":"notify","title":"Done","text":"{query}"} requires "notify"
+
+Placeholders available in action strings: {query}, {arg}, {keyword}.
+Empty copy actions are skipped automatically, so it is safe to place a copy action before open_url or launch_app when the query is optional.
+
+Example (AI website shortcut):
+{"schema":1,"id":"ai.deepseek","name":"DeepSeek","version":"1.0.0","description":"Open DeepSeek and copy the query","keywords":["ds","deepseek"],"permissions":["clipboard.write","open_url"],"commands":[{"id":"open","name":"DeepSeek","description":"Open DeepSeek and copy the query to the clipboard","keywords":["ds","deepseek"],"input":"optional","actions":[{"type":"copy","text":"{query}"},{"type":"open_url","url":"https://chat.deepseek.com/","encode":true}]}]}
+
+Example (multi-command extension):
+{"schema":1,"id":"tools.pdf","name":"PDF Tools","version":"1.0.0","description":"Read and write PDF files","keywords":["pdf"],"permissions":["open_path","clipboard.write"],"commands":[{"id":"open","name":"Open PDF","description":"Open a PDF file","keywords":["pdf open"],"input":"required","actions":[{"type":"open_path","path":"{query}"}]},{"id":"copy-path","name":"Copy PDF Path","description":"Copy the path to the clipboard","keywords":["pdf path"],"input":"required","actions":[{"type":"copy","text":"{query}"}]}]}
+
+Rules:
+- Do not use shell commands or unsupported action types.
+- Keep keywords unique across commands and unlikely to collide with built-in keywords (open, find, settings, clipboard, snip, g, ddg, w, gh, yt).
+- Multiple commands in one extension must each have their own keyword(s).
+- Only use declared permissions."#
+        .to_string()
+}
+
 fn settings_tab_info(tab: SettingsTab) -> (&'static str, &'static str) {
     match tab {
         SettingsTab::General => (
@@ -4255,29 +4010,15 @@ fn settings_tab_info(tab: SettingsTab) -> (&'static str, &'static str) {
             "Clipboard",
             "Privacy-first clipboard history and searchable text snippets.",
         ),
-        SettingsTab::Workflows => (
-            "Workflows",
-            "Install and manage plugins. Alfred workflow packages can be imported with a clear compatibility report.",
+        SettingsTab::Extensions => (
+            "Extensions",
+            "Add AI shortcuts, local agent launchers and scriptable capabilities. Presets install with one click; custom extensions use extension.json and optional JavaScript.",
         ),
         SettingsTab::About => (
             "About",
             "Version, shortcuts and how Kestrel relates to the tools that inspired it.",
         ),
     }
-}
-
-fn workflow_error_item(workflow_name: &str, error: &str) -> LauncherItem {
-    let mut item = LauncherItem::new(
-        format!("workflow:{}:error", workflow_name),
-        "Workflow failed",
-        truncate_chars(error, 180),
-        ItemKind::Error,
-        Action::Settings(Some(SettingsTab::Workflows)),
-    )
-    .with_badge(workflow_name.to_string())
-    .with_copy_text(error.to_string());
-    item.valid = true;
-    item
 }
 
 fn format_count(value: usize) -> String {

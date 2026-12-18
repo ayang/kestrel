@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "id": "dev.kestrel.text-tools",
+  "name": "Text Tools",
+  "version": "1.0.0",
+  "description": "Demo JavaScript extension with multiple commands",
+  "author": "Kestrel",
+  "keywords": ["text"],
+  "permissions": ["clipboard.write", "notify"],
+  "main": "main.js",
+  "commands": [
+    {
+      "id": "upper",
+      "name": "Uppercase and copy",
+      "description": "Convert the query to uppercase and copy it",
+      "keywords": ["text upper"],
+      "input": "required",
+      "handler": "upper"
+    },
+    {
+      "id": "reverse",
+      "name": "Reverse and copy",
+      "description": "Reverse the query and copy it",
+      "keywords": ["text reverse"],
+      "input": "required",
+      "handler": "reverse"
+    }
+  ]
+}

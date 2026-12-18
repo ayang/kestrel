@@ -27,7 +27,7 @@ pub fn slugify(input: &str) -> String {
         out.pop();
     }
     if out.is_empty() {
-        "workflow".to_string()
+        "extension".to_string()
     } else {
         out
     }
@@ -141,10 +141,10 @@ mod tests {
     #[test]
     fn slug_is_stable_and_safe() {
         assert_eq!(slugify("Hello World!"), "hello-world");
-        assert_eq!(slugify("  "), "workflow");
+        assert_eq!(slugify("  "), "extension");
         assert_eq!(
-            slugify("com.example.My_Workflow"),
-            "com-example-my-workflow"
+            slugify("com.example.My_Extension"),
+            "com-example-my-extension"
         );
         assert_eq!(slugify("../../etc/passwd"), "etc-passwd");
     }
