@@ -123,6 +123,10 @@ pub enum Action {
     OpenUrl(String),
     /// Copy text (or an item) to the clipboard.
     CopyText(String),
+    /// Put an image file back on the system clipboard.
+    CopyImage(PathBuf),
+    /// Put a list of files back on the system clipboard.
+    CopyFiles(Vec<PathBuf>),
     /// Run a command declared by an installed extension.
     ExtensionCommand {
         extension_id: String,
@@ -218,6 +222,14 @@ impl LauncherItem {
             Action::OpenPath(path) | Action::Reveal(path) => Some(path.display().to_string()),
             Action::OpenUrl(url) => Some(url.clone()),
             Action::CopyText(text) => Some(text.clone()),
+            Action::CopyImage(path) => Some(path.display().to_string()),
+            Action::CopyFiles(files) => Some(
+                files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
             Action::ExtensionCommand { args, .. } if !args.is_empty() => Some(args.clone()),
             _ => self.path.as_ref().map(|path| path.display().to_string()),
         }
@@ -225,7 +237,10 @@ impl LauncherItem {
 
     pub fn reveal_target(&self) -> Option<PathBuf> {
         self.path.clone().or_else(|| match &self.action {
-            Action::OpenPath(path) | Action::Reveal(path) => Some(path.clone()),
+            Action::OpenPath(path) | Action::Reveal(path) | Action::CopyImage(path) => {
+                Some(path.clone())
+            }
+            Action::CopyFiles(files) => files.first().cloned(),
             _ => None,
         })
     }

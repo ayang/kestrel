@@ -6,10 +6,10 @@
 
 ## 亮点
 
-- **启动即用**：应用搜索、文件搜索、内联计算器/单位换算、网页搜索、剪贴板历史、文本片段、系统命令。
+- **启动即用**：应用搜索、文件搜索、内联计算器/单位换算、网页搜索、剪贴板历史（文本/图片/文件）、文本片段、收藏与别名、快速预览、动作菜单、系统命令。
 - **扩展（Extensions）**：一个扩展可以包含多个命令；简单命令直接声明动作，复杂命令使用内嵌 QuickJS 运行 JavaScript。内置 DeepSeek、ChatGPT、豆包、千问、WorkBuddy AI、DeepSeek Harness（dsh）预设，也支持用户自定义和 AI 生成。
 - **无需 API Key**：Kestrel 本身不集成大模型 API；AI 网站快捷入口只负责复制问题并打开网页，本地 Agent 入口只负责启动已安装应用，由外部产品处理登录和模型调用。
-- **原生桌面体验**：无边框浮层、自绘应用图标与任务栏按钮、深色/浅色主题（浅色模式采用冷灰蓝调色板）、六种强调色、圆角矢量图标；使用系统 UI 字体并加载 CJK 字体。空查询时只显示紧凑的搜索小窗口，输入后自动展开结果列表；搜索栏右侧是可直接点击的 `SETTINGS` 按钮。隐藏启动器时窗口最小化到任务栏/Dock，图标保留。
+- **原生桌面体验**：无边框浮层、自绘应用图标、深色/浅色主题（浅色模式采用冷灰蓝调色板）、六种强调色、圆角矢量图标；使用系统 UI 字体并加载 CJK 字体。空查询时只显示紧凑的搜索小窗口，输入后自动展开结果列表；搜索栏右侧是可直接点击的 `SETTINGS` 按钮。默认开启 `Hide window to tray`：闲置时窗口隐藏，任务栏按钮移除，只留下状态栏/通知区域图标；可通过设置 › General › Window 关闭，恢复为最小化到任务栏。
 - **Linux 托盘图标（AppIndicator / StatusNotifierItem）**：在支持 StatusNotifierItem 的桌面上提供常驻托盘图标，点击或菜单可显示/隐藏启动器，菜单还可以打开设置或退出。GNOME 需要安装并启用 AppIndicator/KStatusNotifierItem 扩展（例如 `gnome-shell-extension-appindicator`）才会显示。
 - **Windows 通知区域图标**：使用原生 Win32 `Shell_NotifyIconW`，左键点击切换启动器显示/隐藏，右键菜单可切换显示、打开设置或退出；Explorer 重启后会自动重新添加图标。Release 版 exe 使用 GUI 子系统，不会出现控制台窗口。
 - **搜索优先级**：结果按“计算器 → 系统命令 → 应用程序 → 文件”分组排序；系统命令支持 `trash`、`lock s`、`empty` 等宽松关键词匹配并优先展示，应用程序不会被大量文件结果压下去。Windows 通过 Shell 提取每个 `.lnk`/`.exe`/`.url` 应用各自的图标并缓存，桌面快捷方式也作为应用处理，文件索引不再把 `.lnk`/`.url` 当普通文件重复列出。
@@ -40,7 +40,7 @@ cargo build --release
 ./target/release/kestrel
 ```
 
-首次运行时默认全局快捷键为 `Alt+Space`。Windows、macOS 和 X11 由系统热键注册；Linux Wayland 通过 XDG `GlobalShortcuts` portal 注册，桌面可能会弹出确认对话框。热键是切换操作：窗口未聚焦时按下会显示/置前，窗口已聚焦时再次按下会最小化隐藏。如果桌面不提供该 portal，可以在桌面环境里把 `kestrel --show` 绑定到自定义快捷键；在 Wayland 下这种回退没有 activation token，合成器可能（取决于桌面策略）不会把已经最小化的窗口恢复到前台，此时可点击任务栏/Dock 图标恢复。Linux 运行时还会启动 StatusNotifierItem 托盘图标；GNOME 需要安装并启用 AppIndicator/KStatusNotifierItem 扩展（例如 `gnome-shell-extension-appindicator`），否则托盘图标不会显示。若 `$XDG_DATA_HOME` 不可写且系统没有安装 `dev.kestrel.Kestrel.desktop`，portal 注册会提示无法准备桌面条目，需要先提供一个有效的 `.desktop` 文件。
+首次运行时默认全局快捷键为 `Alt+Space`。Windows、macOS 和 X11 由系统热键注册；Linux Wayland 通过 XDG `GlobalShortcuts` portal 注册，桌面可能会弹出确认对话框。热键是切换操作：窗口未聚焦时按下会显示/置前，窗口已聚焦时再次按下会隐藏（Windows / Linux X11 默认隐藏到托盘，见设置 › General › Window 的 `Hide window to tray`）。如果桌面不提供该 portal，可以在桌面环境里把 `kestrel --show` 绑定到自定义快捷键；在 Wayland 下这种回退没有 activation token，合成器可能（取决于桌面策略）不会把已经最小化的窗口恢复到前台，此时可点击任务栏/Dock 图标恢复。Linux 运行时还会启动 StatusNotifierItem 托盘图标；GNOME 需要安装并启用 AppIndicator/KStatusNotifierItem 扩展（例如 `gnome-shell-extension-appindicator`），否则托盘图标不会显示。若 `$XDG_DATA_HOME` 不可写且系统没有安装 `dev.kestrel.Kestrel.desktop`，portal 注册会提示无法准备桌面条目，需要先提供一个有效的 `.desktop` 文件。
 
 安装示例扩展：
 
@@ -58,18 +58,22 @@ cargo build --release
 
 | 功能 | 使用方式 | 说明 |
 | --- | --- | --- |
-| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop`；macOS 扫描 `.app`；Windows 扫描开始菜单、任务栏固定项、桌面快捷方式、WindowsApps 以及 `.lnk/.url/.exe`，并通过 Shell 提取每个应用自己的图标缓存为 PNG。Linux 支持解析 PNG 图标并显示，macOS 目前使用统一的类型图标块。 |
+| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop`；macOS 扫描 `.app` 并从 `.icns` 提取应用图标；Windows 扫描开始菜单、任务栏固定项、桌面快捷方式、WindowsApps 以及 `.lnk/.url/.exe`，并通过 Shell 提取每个应用自己的图标缓存为 PNG。Linux 支持解析 PNG 图标并显示。 |
 | 文件搜索 | 直接输入，或 `open <名称>`、`find <名称>` | 后台索引主目录（可配置根目录、深度、数量上限）；跳过隐藏目录、符号链接和常见构建目录；结果可打开或定位。 |
 | 科学计算与换算 | `2+3*4`、`sqrt(144)`、`15% of 200`、`10 km to mi` | 完整递归下降解析器；支持括号、幂、一元负号、函数、常数和常用单位换算；无网络依赖。 |
 | 网页搜索 | `g`、`ddg`、`w`、`gh`、`yt` 后接查询 | 可在 `config.json` 中增加自定义搜索；无本地结果时可显示回退搜索。 |
-| 剪贴板历史 | 输入 `clip`（别名 `cb`、`clipboard`）或按 `Ctrl+Shift+V` 打开 | 默认关闭，可在设置里开启；只保存文本，限制条数和保留天数；数据保存在本机 `clipboard.json`。完整说明见[剪贴板历史用户手册](docs/CLIPBOARD.md)。 |
+| 剪贴板历史 | 输入 `clip`（别名 `cb`、`clipboard`）或按 `Ctrl+Shift+V` 打开 | 默认关闭，可在设置里开启；保存文本、图片（PNG 缓存）和文件列表，限制条数和保留天数；可选 `Auto-paste after copy` 自动粘贴到先前聚焦的应用。完整说明见[剪贴板历史用户手册](docs/CLIPBOARD.md)。 |
 | 文本片段 | 输入 `snip` 过滤 | 在设置页增删改；回车复制。**尚未实现**全局按键自动展开。 |
+| 收藏与别名 | 空查询显示收藏；输入别名关键字（如 `docs`、`wk rust`、`gh q {query}`） | `Ctrl+K` 动作菜单可把结果固定为收藏；设置 › General 的 “Aliases & favorites” 可增删改别名和目标（路径、URL、应用、复制文本、shell、启动程序、扩展命令），`{query}` 替换为关键字后的文本。 |
+| 动作菜单 | 选中结果后按 `Ctrl+K`（macOS `Cmd+K`） | 可打开、在文件管理器中定位、复制、固定/取消收藏、切换预览；支持 ↑↓/Enter/Esc 与鼠标。 |
+| 快速预览 | 选中结果后按 `Ctrl+P`（macOS `Cmd+P`） | 右侧预览面板显示文本文件片段、图片缩略图与尺寸、文件夹条目和文件元数据；读取有上限，不会阻塞大文件。 |
 | 系统命令 | `lock`、`sleep`、`emptytrash`、`reindex`、`reload`、`quit` | 按平台调用系统工具；`>` 前缀可在默认 shell 中执行命令。 |
 | 扩展 | 输入扩展命令关键字 | 一个扩展包含多个命令；声明式动作或内嵌 JavaScript。支持预设、用户自定义和 AI 生成。见[扩展文档](docs/EXTENSIONS.md)。 |
-| 任务栏 / 全局唤起 | `Esc` 最小化；`Alt+Space` 切换显示/置前/隐藏；点击任务栏、Linux/Windows 托盘图标切换 | 运行期间窗口保留任务栏/Dock 按钮；自绘图标用作窗口图标。Wayland 热键走 portal；Linux 托盘图标走 StatusNotifierItem；Windows 使用原生 Win32 通知区域图标（右键菜单包含显示/隐藏、设置、退出）。 |
+| 任务栏 / 全局唤起 | `Esc` 隐藏；`Alt+Space` 切换显示/置前/隐藏；点击 Linux/Windows 托盘图标切换；`kestrel --show` 唤起 | 默认（Windows / Linux X11）闲置时窗口消失且不占任务栏，只保留托盘图标；托盘图标、全局热键和 IPC 都能恢复窗口。Windows 使用原生 Win32 通知区域图标（右键菜单包含显示/隐藏、设置、退出），空闲时窗口标记为工具窗口并移除任务栏按钮；Linux 使用 StatusNotifierItem；Wayland 保持最小化到任务栏以配合 activation token。设置 › General › Window 的 `Hide window to tray` 可关闭（重启生效），恢复为最小化到任务栏。设置 › General 还支持 `Record shortcut` 录制热键和 `Launch at login` 随系统启动。 |
 | 紧凑启动器 | 打开或清空搜索框 | 没有搜索内容时只显示一个小搜索窗口，开始输入后展开完整结果列表；右侧 `SETTINGS` 按钮或 `Ctrl+,` 可打开设置。 |
 | 失去焦点隐藏 | 设置 › General › Window | 开关 “Hide when switching apps”：开启后切换到其他程序时自动隐藏启动器（保存为 `hide_on_blur`）。 |
-| 查询历史 / 大字体 / 快速预览 / 联系人等 | — | 尚未实现，详见[支持矩阵](docs/PLATFORM.md)。 |
+| 隐藏到托盘 | 设置 › General › Window | 开关 “Hide window to tray”（默认开启，保存为 `hide_to_tray`）：启用时窗口没有任务栏按钮，隐藏后只留下托盘图标；需重启 Kestrel 生效。系统托盘不可用（例如 macOS 或 Wayland）时自动回退为最小化到任务栏。 |
+| 查询历史 / 大字体 / 联系人等 | — | 尚未实现，详见[支持矩阵](docs/PLATFORM.md)。 |
 
 ## 扩展（Extensions）
 
@@ -135,7 +139,9 @@ function upper(ctx) {
 | `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`） | 打开剪贴板历史（搜索框填入起始关键字并列出历史） |
 | `Tab` | 补全自动补全建议 / 扩展命令关键字 |
 | `Ctrl+,`（macOS 为 `Cmd+,`） | 打开设置 |
-| `Esc` | 最小化启动器并保留任务栏/Dock 图标（设置页内为返回） |
+| `Ctrl+K`（macOS 为 `Cmd+K`） | 打开选中结果的动作菜单（打开 / 定位 / 复制 / 收藏 / 预览） |
+| `Ctrl+P`（macOS 为 `Cmd+P`） | 切换选中结果的快速预览面板 |
+| `Esc` | 隐藏启动器并保留托盘图标（关闭 `Hide window to tray` 时最小化到任务栏；设置页内为返回；动作菜单内为关闭菜单） |
 | `Ctrl+Q`（macOS 为 `Cmd+Q`） | 退出 |
 
 鼠标悬停和单击在启动器中也可用。设置页全部通过点击导航。
@@ -178,9 +184,10 @@ cargo test
 cargo build --release
 ```
 
-测试覆盖模糊匹配、计算器、文件索引、配置、桌面条目解析、剪贴板历史、扩展清单校验、多命令匹配、预设动作执行、内嵌 JavaScript 处理器与权限校验、扩展示例端到端运行、托盘图标元数据/ARGB 像素转换、热键切换判定，以及 CLI 的纯逻辑。另有手动探针 [tests/portal_probe.rs](tests/portal_probe.rs)，用于在真实 Wayland 会话或模拟的 GlobalShortcuts portal 上验证热键绑定、激活与重新绑定；[tests/tray_probe.rs](tests/tray_probe.rs) 配合 [tests/fixtures/mock_status_notifier_watcher.py](tests/fixtures/mock_status_notifier_watcher.py) 验证托盘服务向 StatusNotifierWatcher 注册。
+测试覆盖模糊匹配、计算器、文件索引、配置（含别名/收藏校验与序列化）、桌面条目解析、ICNS 图标提取、剪贴板历史（文本/图片/文件与文件列表识别）、快速预览、别名展开与收藏排序、热键录制转换、扩展清单校验、多命令匹配、预设动作执行、内嵌 JavaScript 处理器与权限校验、扩展示例端到端运行、托盘图标元数据/ARGB 像素转换、热键切换判定，以及 CLI 的纯逻辑。另有手动探针 [tests/portal_probe.rs](tests/portal_probe.rs)，用于在真实 Wayland 会话或模拟的 GlobalShortcuts portal 上验证热键绑定、激活与重新绑定；[tests/tray_probe.rs](tests/tray_probe.rs) 配合 [tests/fixtures/mock_status_notifier_watcher.py](tests/fixtures/mock_status_notifier_watcher.py) 验证托盘服务向 StatusNotifierWatcher 注册。
 
 桌面界面在本机 Linux + Xvfb（软件 Mesa/llvmpipe）下做过实际启动、键入、IPC 唤起、复制动作、设置页、主题切换等交互验证，并验证了窗口图标写入 `_NET_WM_ICON`、隐藏后通过焦点恢复重新唤起，以及在模拟 GlobalShortcuts portal 下绑定、激活、改键和 host app id 注册。Windows 上在本机桌面会话构建并运行了 release exe，验证了通知区域图标、全局热键、CLI 输出、应用搜索、桌面快捷方式处理和扩展预设/脚本命令。macOS 的代码路径通过平台 `cfg`、跨平台 crate 与 CI 矩阵准备，未在 macOS 主机上实际链接运行。
+
 
 ## 目录
 
@@ -202,10 +209,8 @@ tests/             扩展与示例端到端测试
 
 - 扩展可视化/表单编辑器与在线共享。
 - 扩展脚本的更多宿主 API（受权限约束的存储、HTTP 等）。
-- 剪贴板图片/文件历史，以及可选的自动粘贴。
-- 全局快捷键录制 UI、随系统启动。
-- macOS/Windows 原生图标提取。
-- 全局文本自动展开与快速预览。
+- 查询历史、使用统计与大字体模式。
+- 全局文本自动展开与联系人搜索。
 
 ## 声明
 

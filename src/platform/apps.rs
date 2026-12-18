@@ -464,6 +464,7 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
                 let name = name.to_string();
                 let search = format!("{name} {name}");
                 let id = format!("app:{}", path.display());
+                let icon_path = macos_app_icon(&path);
                 out.push(AppEntry {
                     id,
                     name_lower: name.to_lowercase(),
@@ -472,13 +473,125 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
                     path,
                     launch: None,
                     keywords: String::new(),
-                    icon_path: None,
+                    icon_path,
                 });
             }
         } else {
             scan_macos_dir(&path, depth - 1, out);
         }
     }
+}
+
+/// Locate an app's `.icns` (preferring `CFBundleIconFile` from Info.plist) and
+/// cache it as a PNG that the launcher can decode like any other app icon.
+#[cfg(target_os = "macos")]
+fn macos_app_icon(app_path: &Path) -> Option<PathBuf> {
+    let resources = app_path.join("Contents").join("Resources");
+    let mut icns: Option<PathBuf> = None;
+    if let Ok(info_bytes) = fs::read(app_path.join("Contents").join("Info.plist")) {
+        if let Ok(info) = plist::Value::from_reader(std::io::Cursor::new(info_bytes)) {
+            if let Some(dict) = info.as_dictionary() {
+                if let Some(icon) = dict.get("CFBundleIconFile").and_then(|value| value.as_string())
+                {
+                    let icon = icon.trim();
+                    let candidates = [
+                        resources.join(icon),
+                        resources.join(format!("{icon}.icns")),
+                    ];
+                    icns = candidates.into_iter().find(|candidate| candidate.is_file());
+                }
+            }
+        }
+    }
+    if icns.is_none() {
+        if let Ok(read_dir) = fs::read_dir(&resources) {
+            icns = read_dir
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"))
+                });
+        }
+    }
+    let icns = icns?;
+    let source_name = app_path.display().to_string();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&source_name, &mut hash);
+    let cache_path = crate::platform::paths::cache_dir()
+        .join("app-icons")
+        .join(format!("macos-{:016x}.png", std::hash::Hasher::finish(&hash)));
+    if cache_path.is_file() {
+        return Some(cache_path);
+    }
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = fs::read(&icns) {
+        if let Some(png) = extract_png_from_icns(&bytes) {
+            if fs::write(&cache_path, png).is_ok() {
+                return Some(cache_path);
+            }
+        }
+    }
+    // Fall back to the macOS `sips` converter for older ICNS variants.
+    let status = std::process::Command::new("sips")
+        .args(["-s", "format", "png"])
+        .arg(&icns)
+        .arg("--out")
+        .arg(&cache_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.is_ok_and(|status| status.success()) && cache_path.is_file() {
+        Some(cache_path)
+    } else {
+        None
+    }
+}
+
+/// Extract the largest embedded PNG from an Apple ICNS container, if present.
+/// Modern ICNS files store PNG (or JPEG 2000) payloads tagged ic07..ic14.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn extract_png_from_icns(bytes: &[u8]) -> Option<Vec<u8>> {
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    const PREFERRED: [&[u8; 4]; 8] = [
+        b"ic10", b"ic09", b"ic14", b"ic13", b"ic08", b"ic12", b"ic07", b"ic11",
+    ];
+    if bytes.len() < 8 || &bytes[..4] != b"icns" {
+        return None;
+    }
+    let total = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let end = total.min(bytes.len());
+    let mut best: Option<(usize, Vec<u8>)> = None;
+    let mut offset = 8;
+    while offset + 8 <= end {
+        let tag = &bytes[offset..offset + 4];
+        let length =
+            u32::from_be_bytes([bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]])
+                as usize;
+        if length < 8 || offset + length > end {
+            break;
+        }
+        let data = &bytes[offset + 8..offset + length];
+        if data.starts_with(&PNG_MAGIC) {
+            let rank = PREFERRED
+                .iter()
+                .position(|preferred| *preferred == tag)
+                .unwrap_or(usize::MAX);
+            let replace = match &best {
+                None => true,
+                Some((best_rank, best_data)) => rank < *best_rank || data.len() > best_data.len(),
+            };
+            if replace {
+                best = Some((rank, data.to_vec()));
+            }
+        }
+        offset += length;
+    }
+    best.map(|(_, data)| data)
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +999,25 @@ mod tests {
         assert!(parse_desktop_entry(text, Path::new("/tmp/hidden.desktop")).is_none());
         let text = "[Desktop Entry]\nType=Link\nName=Link\nURL=https://example.com\n";
         assert!(parse_desktop_entry(text, Path::new("/tmp/link.desktop")).is_none());
+    }
+
+    #[test]
+    fn icns_extracts_largest_preferred_png_chunk() {
+        let small = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let large = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9, 9, 9, 9, 9];
+        let mut chunks = Vec::new();
+        for (tag, data) in [(b"ic07", &small[..]), (b"ic08", &large[..])] {
+            chunks.extend_from_slice(tag);
+            chunks.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+            chunks.extend_from_slice(data);
+        }
+        let mut icns = Vec::new();
+        icns.extend_from_slice(b"icns");
+        icns.extend_from_slice(&((chunks.len() + 8) as u32).to_be_bytes());
+        icns.extend_from_slice(&chunks);
+        let extracted = extract_png_from_icns(&icns).unwrap();
+        assert_eq!(extracted, large);
+        assert!(extract_png_from_icns(b"not an icns file").is_none());
     }
 
     #[cfg(windows)]

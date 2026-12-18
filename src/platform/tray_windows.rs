@@ -5,13 +5,19 @@
 //! "Show / Hide", "Settings…" and "Quit". The icon is re-added when Explorer
 //! restarts.
 
+use std::cell::Cell;
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
 
+use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -19,18 +25,180 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, GWLP_USERDATA, HICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, UnregisterClassW, GWLP_USERDATA, GWL_EXSTYLE, HICON,
+    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWMINNOACTIVE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 type ToggleCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 type SettingsCallback = Arc<dyn Fn() + Send + Sync>;
 type QuitCallback = Arc<dyn Fn() + Send + Sync>;
+
+const CLSID_TASKBAR_LIST: GUID =
+    GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+const IID_ITASKBAR_LIST: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
+
+#[allow(non_snake_case)]
+#[repr(C)]
+struct IUnknownVtbl {
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    Release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+struct ITaskbarListVtbl {
+    parent: IUnknownVtbl,
+    HrInit: unsafe extern "system" fn(*mut ITaskbarList) -> HRESULT,
+    AddTab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
+    DeleteTab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
+    ActivateTab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
+    SetActiveAlt: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+struct ITaskbarList {
+    lpVtbl: *const ITaskbarListVtbl,
+}
+
+thread_local! {
+    static TASKBAR_LIST: Cell<*mut ITaskbarList> = const { Cell::new(null_mut()) };
+}
+
+unsafe fn taskbar_list() -> *mut ITaskbarList {
+    TASKBAR_LIST.with(|slot| {
+        let existing = slot.get();
+        if !existing.is_null() {
+            return existing;
+        }
+        // Keep COM initialized on the UI thread for the process lifetime.
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let mut object: *mut c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TASKBAR_LIST,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_ITASKBAR_LIST,
+            &mut object,
+        );
+        if hr < 0 || object.is_null() {
+            return null_mut();
+        }
+        let list = object as *mut ITaskbarList;
+        let hr = ((*(*list).lpVtbl).HrInit)(list);
+        if hr < 0 {
+            return null_mut();
+        }
+        slot.set(list);
+        list
+    })
+}
+
+unsafe extern "system" fn find_kestrel_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let state = &mut *(lparam as *mut (u32, HWND));
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != state.0 {
+        return 1;
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return 1;
+    }
+    let mut buffer = vec![0u16; len as usize + 1];
+    let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+    let title = String::from_utf16_lossy(&buffer[..copied.max(0) as usize]);
+    if title == "Kestrel" {
+        state.1 = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn own_main_window() -> HWND {
+    let mut state: (u32, HWND) = (std::process::id(), null_mut());
+    unsafe {
+        EnumWindows(
+            Some(find_kestrel_window),
+            &mut state as *mut (u32, HWND) as LPARAM,
+        );
+    }
+    state.1
+}
+
+/// Mark the launcher window as a tool window (no taskbar/Alt-Tab entry) or
+/// restore a normal app window style.
+unsafe fn apply_toolwindow_style(window: HWND, tool: bool) -> bool {
+    let current = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+    let desired = if tool {
+        (current | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+    } else {
+        (current & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+    };
+    if current == desired {
+        return false;
+    }
+    SetWindowLongPtrW(window, GWL_EXSTYLE, desired as isize);
+    SetWindowPos(
+        window,
+        null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    true
+}
+
+/// Hide the launcher from the taskbar while keeping it in the iconic state so
+/// winit still dispatches `RedrawRequested` and wake flags are processed.
+pub fn minimize_to_tray() {
+    unsafe {
+        let window = own_main_window();
+        if window.is_null() {
+            return;
+        }
+        apply_toolwindow_style(window, true);
+        // Hide/show forces Explorer to re-evaluate the window style immediately.
+        ShowWindow(window, SW_HIDE);
+        ShowWindow(window, SW_SHOWMINNOACTIVE);
+    }
+}
+
+/// Add or remove the launcher window's taskbar tab on the UI thread. Winit's
+/// startup `skip_taskbar` only calls `ITaskbarList::DeleteTab`, which Explorer
+/// can undo when the window is shown; `WS_EX_TOOLWINDOW` keeps the window out
+/// of the taskbar reliably while "Hide window to tray" is enabled.
+pub fn set_taskbar_tab_visible(visible: bool) -> bool {
+    unsafe {
+        let window = own_main_window();
+        if window.is_null() {
+            return false;
+        }
+        apply_toolwindow_style(window, !visible);
+        let list = taskbar_list();
+        if !list.is_null() {
+            let vtbl = (*list).lpVtbl;
+            if visible {
+                let _ = ((*vtbl).AddTab)(list, window);
+            } else {
+                let _ = ((*vtbl).DeleteTab)(list, window);
+            }
+        }
+        true
+    }
+}
 
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;

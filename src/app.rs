@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
-use crate::config::Config;
+use crate::config::{Alias, Config, Favorite, ShortcutAction};
 use crate::extensions::engine::{self, Effect, RunOutcome};
 use crate::extensions::presets;
 use crate::extensions::{Extension, ExtensionManager};
@@ -23,9 +23,11 @@ use crate::fileindex::{self, FileIndex, IndexConfig};
 use crate::ipc::{self, IpcMessage};
 use crate::model::{Action, ItemKind, LauncherItem, SettingsTab};
 use crate::platform::apps::{self, AppEntry};
-use crate::platform::clipboard::{self, ClipboardHistory};
+use crate::platform::autostart;
+use crate::platform::clipboard::{self, ClipEvent, ClipboardHistory};
 use crate::platform::hotkey::{self, HotkeyService, HotkeyStatus};
 use crate::platform::{open, paths, system};
+use crate::preview::{self, PreviewData, PreviewKind};
 use crate::search::{self, core_search};
 use crate::theme::{self, Theme, ACCENTS};
 use crate::usage::UsageStore;
@@ -36,6 +38,7 @@ pub const COMPACT_WINDOW_SIZE: [f32; 2] = [620.0, 108.0];
 pub const LAUNCHER_WINDOW_SIZE: [f32; 2] = [760.0, 580.0];
 const COMPACT_SIZE: Vec2 = Vec2::new(620.0, 108.0);
 const LAUNCHER_SIZE: Vec2 = Vec2::new(760.0, 580.0);
+const PREVIEW_WIDTH: f32 = 280.0;
 const SETTINGS_SIZE: Vec2 = Vec2::new(960.0, 740.0);
 const ROW_HEIGHT: f32 = 60.0;
 const FOOTER_HEIGHT: f32 = 26.0;
@@ -218,6 +221,153 @@ enum ExtEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteCommand {
+    Open,
+    Reveal,
+    Copy,
+    ToggleFavorite,
+    TogglePreview,
+}
+
+impl PaletteCommand {
+    fn label(self, pinned: bool) -> &'static str {
+        match self {
+            PaletteCommand::Open => "Open",
+            PaletteCommand::Reveal => "Reveal in file manager",
+            PaletteCommand::Copy => "Copy",
+            PaletteCommand::ToggleFavorite => {
+                if pinned {
+                    "Remove from favorites"
+                } else {
+                    "Pin to favorites"
+                }
+            }
+            PaletteCommand::TogglePreview => "Toggle preview",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PaletteState {
+    item: LauncherItem,
+    commands: Vec<PaletteCommand>,
+    selected: usize,
+    pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasActionKind {
+    Path,
+    Url,
+    App,
+    Copy,
+    Shell,
+    Launch,
+    Extension,
+}
+
+impl AliasActionKind {
+    const ALL: [AliasActionKind; 7] = [
+        AliasActionKind::Path,
+        AliasActionKind::Url,
+        AliasActionKind::App,
+        AliasActionKind::Copy,
+        AliasActionKind::Shell,
+        AliasActionKind::Launch,
+        AliasActionKind::Extension,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            AliasActionKind::Path => "Path",
+            AliasActionKind::Url => "URL",
+            AliasActionKind::App => "Application",
+            AliasActionKind::Copy => "Copy text",
+            AliasActionKind::Shell => "Shell",
+            AliasActionKind::Launch => "Launch",
+            AliasActionKind::Extension => "Extension",
+        }
+    }
+
+    fn of(action: &ShortcutAction) -> Self {
+        match action {
+            ShortcutAction::Path { .. } => AliasActionKind::Path,
+            ShortcutAction::Url { .. } => AliasActionKind::Url,
+            ShortcutAction::App { .. } => AliasActionKind::App,
+            ShortcutAction::Copy { .. } => AliasActionKind::Copy,
+            ShortcutAction::Shell { .. } => AliasActionKind::Shell,
+            ShortcutAction::Launch { .. } => AliasActionKind::Launch,
+            ShortcutAction::Extension { .. } => AliasActionKind::Extension,
+        }
+    }
+
+    fn target_text(action: &ShortcutAction) -> String {
+        match action {
+            ShortcutAction::Path { path } => path.clone(),
+            ShortcutAction::Url { url } => url.clone(),
+            ShortcutAction::App { name } => name.clone(),
+            ShortcutAction::Copy { text } => text.clone(),
+            ShortcutAction::Shell { command } => command.clone(),
+            ShortcutAction::Launch { program, args, .. } => {
+                if args.is_empty() {
+                    program.clone()
+                } else {
+                    format!("{program} {}", args.join(" "))
+                }
+            }
+            ShortcutAction::Extension {
+                extension_id,
+                command_id,
+                ..
+            } => format!("{extension_id}:{command_id}"),
+        }
+    }
+
+    fn build(self, target: &str) -> ShortcutAction {
+        let target = target.trim();
+        match self {
+            AliasActionKind::Path => ShortcutAction::Path {
+                path: target.to_string(),
+            },
+            AliasActionKind::Url => ShortcutAction::Url {
+                url: target.to_string(),
+            },
+            AliasActionKind::App => ShortcutAction::App {
+                name: target.to_string(),
+            },
+            AliasActionKind::Copy => ShortcutAction::Copy {
+                text: target.to_string(),
+            },
+            AliasActionKind::Shell => ShortcutAction::Shell {
+                command: target.to_string(),
+            },
+            AliasActionKind::Launch => {
+                let mut parts = target.split_whitespace();
+                let program = parts.next().unwrap_or("").to_string();
+                let args = parts.map(str::to_string).collect();
+                ShortcutAction::Launch {
+                    program,
+                    args,
+                    cwd: None,
+                }
+            }
+            AliasActionKind::Extension => {
+                let (extension_id, command_id) = target
+                    .split_once(':')
+                    .map(|(left, right)| (left.to_string(), right.to_string()))
+                    .unwrap_or_else(|| (target.to_string(), String::new()));
+                ShortcutAction::Extension {
+                    extension_id,
+                    command_id,
+                    args: String::new(),
+                    keyword: String::new(),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct KeyActions {
     quit: bool,
@@ -232,6 +382,8 @@ struct KeyActions {
     up: bool,
     page_down: bool,
     page_up: bool,
+    palette: bool,
+    preview: bool,
 }
 
 pub struct KestrelApp {
@@ -251,6 +403,10 @@ pub struct KestrelApp {
     last_search_ms: f32,
     scroll_to_selected: bool,
     input_focus_pending: bool,
+    preview_open: bool,
+    preview_cache: Option<PreviewData>,
+    preview_texture: Option<(PathBuf, egui::TextureHandle)>,
+    action_palette: Option<PaletteState>,
 
     in_settings: bool,
     settings_tab: SettingsTab,
@@ -259,13 +415,15 @@ pub struct KestrelApp {
     settings_message: Option<SettingsMessage>,
     extension_json_input: String,
     confirm_remove: Option<String>,
+    hotkey_recording: bool,
+    autostart_enabled: bool,
 
     wake: Arc<Wake>,
     hotkey: HotkeyService,
     pending_portal_hotkey: Option<String>,
     _ipc_listener: Option<ipc::Listener>,
     _clipboard_thread: Option<JoinHandle<()>>,
-    clipboard_rx: Receiver<String>,
+    clipboard_rx: Receiver<ClipEvent>,
 
     file_rx: Receiver<FileEvent>,
     file_tx: Sender<FileEvent>,
@@ -281,6 +439,9 @@ pub struct KestrelApp {
 
     hidden: bool,
     hidden_focus_lost: bool,
+    tray_available: bool,
+    hide_taskbar: bool,
+    taskbar_style_applied: bool,
     compact_window: bool,
     positioned: bool,
     last_show_at: Instant,
@@ -369,7 +530,7 @@ impl KestrelApp {
             Err(error) => {
                 let message = format!(
                     "Single-instance control is unavailable on port {} ({error})",
-                    ipc::PORT
+                    ipc::port()
                 );
                 eprintln!("kestrel: {message}");
                 global_notice = Some(match global_notice {
@@ -397,6 +558,15 @@ impl KestrelApp {
         };
         #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
         let tray_error: Option<String> = None;
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        let tray_available = tray_error.is_none();
+        #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+        let tray_available = false;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let wayland_session = hotkey::wayland_session_active();
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let wayland_session = false;
+        let hide_taskbar = hide_to_tray_enabled(config.hide_to_tray, tray_available, wayland_session);
         if let Some(message) = tray_error {
             global_notice = Some(match global_notice {
                 Some(existing) => format!("{existing}\n{message}"),
@@ -423,6 +593,10 @@ impl KestrelApp {
             last_search_ms: 0.0,
             scroll_to_selected: false,
             input_focus_pending: true,
+            preview_open: false,
+            preview_cache: None,
+            preview_texture: None,
+            action_palette: None,
             in_settings: false,
             settings_tab: SettingsTab::General,
             settings_hotkey,
@@ -430,6 +604,8 @@ impl KestrelApp {
             settings_message: None,
             extension_json_input: String::new(),
             confirm_remove: None,
+            hotkey_recording: false,
+            autostart_enabled: autostart::enabled(),
             wake,
             hotkey,
             pending_portal_hotkey: None,
@@ -448,6 +624,9 @@ impl KestrelApp {
             extension_logs: Vec::new(),
             hidden: false,
             hidden_focus_lost: false,
+            tray_available,
+            hide_taskbar,
+            taskbar_style_applied: false,
             compact_window: true,
             positioned: false,
             last_show_at: now,
@@ -556,20 +735,34 @@ impl KestrelApp {
 
     fn poll_clipboard_events(&mut self, ctx: &Context) {
         let mut changed = false;
-        while let Ok(text) = self.clipboard_rx.try_recv() {
-            if self.config.clipboard_enabled {
-                let now = now_unix();
-                if self.clipboard.add(
-                    text,
-                    now,
-                    self.config.clipboard_limit,
-                    self.config.clipboard_retention_days,
-                ) {
-                    changed = true;
+        while let Ok(event) = self.clipboard_rx.try_recv() {
+            if !self.config.clipboard_enabled {
+                continue;
+            }
+            let now = now_unix();
+            let limit = self.config.clipboard_limit;
+            let retention = self.config.clipboard_retention_days;
+            match event {
+                ClipEvent::Text(text) => {
+                    if let Some(files) = clipboard::parse_file_list(&text) {
+                        if self.clipboard.add_files(files, now, limit, retention) {
+                            changed = true;
+                        }
+                    } else if self.clipboard.add(text, now, limit, retention) {
+                        changed = true;
+                    }
+                }
+                ClipEvent::Image { file_name, png } => {
+                    if clipboard::store_image(&file_name, &png).is_ok()
+                        && self.clipboard.add_image(file_name, now, limit, retention)
+                    {
+                        changed = true;
+                    }
                 }
             }
         }
         if changed {
+            self.clipboard.cleanup_images();
             let _ = self.clipboard.save();
             if !self.in_settings {
                 self.update_results(ctx);
@@ -856,15 +1049,25 @@ impl KestrelApp {
     }
 
     fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
-        if self.clipboard_handle.is_none() {
-            self.clipboard_handle = arboard::Clipboard::new().ok();
+        clipboard::set_text(&mut self.clipboard_handle, text)
+    }
+
+    fn schedule_auto_paste(&self) {
+        if !self.config.auto_paste {
+            return;
         }
-        let Some(handle) = self.clipboard_handle.as_mut() else {
-            return Err("Clipboard is unavailable on this desktop session".into());
-        };
-        handle
-            .set_text(text.to_string())
-            .map_err(|error| format!("Could not write to clipboard: {error}"))
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(240));
+            if let Err(error) = clipboard::simulate_paste() {
+                eprintln!("kestrel: auto-paste failed: {error}");
+            }
+        });
+    }
+
+    fn finish_copy_action(&mut self, ctx: &Context, id: &str) {
+        self.record_usage(id);
+        self.hide_window(ctx);
+        self.schedule_auto_paste();
     }
 
     fn activate_index(&mut self, ctx: &Context, index: usize) {
@@ -896,12 +1099,31 @@ impl KestrelApp {
                 self.open_settings(ctx, tab.unwrap_or(SettingsTab::General));
             }
             Action::CopyText(text) => match self.copy_to_clipboard(&text) {
-                Ok(()) => {
-                    self.record_usage(&item.id);
-                    self.hide_window(ctx);
-                }
+                Ok(()) => self.finish_copy_action(ctx, &item.id),
                 Err(error) => self.show_toast(ToastKind::Error, error),
             },
+            Action::CopyImage(path) => {
+                if self.clipboard_handle.is_none() {
+                    self.clipboard_handle = arboard::Clipboard::new().ok();
+                }
+                let Some(handle) = self.clipboard_handle.as_mut() else {
+                    self.show_toast(
+                        ToastKind::Error,
+                        "Clipboard is unavailable on this desktop session",
+                    );
+                    return;
+                };
+                match clipboard::set_image_from_file(handle, &path) {
+                    Ok(()) => self.finish_copy_action(ctx, &item.id),
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
+            Action::CopyFiles(files) => {
+                match clipboard::copy_files(&mut self.clipboard_handle, &files) {
+                    Ok(()) => self.finish_copy_action(ctx, &item.id),
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
             Action::OpenUrl(url) => {
                 if let Err(error) = open::open_url(&url) {
                     self.show_toast(ToastKind::Error, error);
@@ -954,6 +1176,7 @@ impl KestrelApp {
             }
             Action::ClearClipboard => {
                 self.clipboard.clear();
+                self.clipboard.cleanup_images();
                 let _ = self.clipboard.save();
                 self.show_toast(ToastKind::Success, "Clipboard history cleared");
                 self.update_results(ctx);
@@ -1028,13 +1251,212 @@ impl KestrelApp {
         }
     }
 
+    fn open_action_palette(&mut self) {
+        let Some(item) = self.results.get(self.selected).cloned() else {
+            return;
+        };
+        if !item.valid {
+            return;
+        }
+        let pinned = self
+            .config
+            .favorites
+            .iter()
+            .any(|favorite| favorite.id == item.id);
+        let mut commands = vec![PaletteCommand::Open];
+        if item.reveal_target().is_some() {
+            commands.push(PaletteCommand::Reveal);
+        }
+        if item.copy_payload().is_some() {
+            commands.push(PaletteCommand::Copy);
+        }
+        if shortcut_from_item(&item).is_some() {
+            commands.push(PaletteCommand::ToggleFavorite);
+        }
+        if can_preview_item(&item) {
+            commands.push(PaletteCommand::TogglePreview);
+        }
+        self.action_palette = Some(PaletteState {
+            item,
+            commands,
+            selected: 0,
+            pinned,
+        });
+    }
+
+    fn execute_palette_command(&mut self, ctx: &Context, command: PaletteCommand) {
+        let Some(state) = self.action_palette.take() else {
+            return;
+        };
+        let item = state.item;
+        match command {
+            PaletteCommand::Open => self.activate(ctx, item),
+            PaletteCommand::Reveal => {
+                let Some(path) = item.reveal_target() else {
+                    return;
+                };
+                match open::reveal_path(&path) {
+                    Ok(()) => {
+                        self.record_usage(&item.id);
+                        self.hide_window(ctx);
+                    }
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
+            PaletteCommand::Copy => {
+                let Some(text) = item.copy_payload() else {
+                    return;
+                };
+                match self.copy_to_clipboard(&text) {
+                    Ok(()) => self.show_toast(ToastKind::Success, "Copied to clipboard"),
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
+            PaletteCommand::ToggleFavorite => self.toggle_favorite(ctx, &item),
+            PaletteCommand::TogglePreview => self.toggle_preview(ctx),
+        }
+    }
+
+    fn toggle_favorite(&mut self, ctx: &Context, item: &LauncherItem) {
+        if let Some(index) = self
+            .config
+            .favorites
+            .iter()
+            .position(|favorite| favorite.id == item.id)
+        {
+            self.config.favorites.remove(index);
+            self.show_toast(ToastKind::Success, "Removed from favorites");
+        } else {
+            let Some(action) = shortcut_from_item(item) else {
+                self.show_toast(ToastKind::Warning, "This result cannot be pinned");
+                return;
+            };
+            self.config.favorites.push(Favorite {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                action,
+            });
+            self.show_toast(ToastKind::Success, "Pinned to favorites");
+        }
+        self.mark_config_dirty();
+        self.update_results(ctx);
+        self.preview_cache = None;
+    }
+
+    fn toggle_preview(&mut self, ctx: &Context) {
+        if self.preview_open {
+            self.preview_open = false;
+            self.preview_cache = None;
+            self.preview_texture = None;
+        } else {
+            if self.selected_preview_path().is_none() {
+                self.show_toast(ToastKind::Warning, "This result has no preview");
+                return;
+            }
+            self.preview_open = true;
+            self.preview_cache = None;
+            self.preview_texture = None;
+        }
+        self.apply_launcher_size(ctx);
+    }
+
+    fn selected_preview_path(&self) -> Option<PathBuf> {
+        let item = self.results.get(self.selected)?;
+        if !can_preview_item(item) {
+            return None;
+        }
+        item.path.clone()
+    }
+
+    fn launcher_size(&self) -> Vec2 {
+        if self.preview_open {
+            Vec2::new(LAUNCHER_SIZE.x + PREVIEW_WIDTH + 12.0, LAUNCHER_SIZE.y)
+        } else {
+            LAUNCHER_SIZE
+        }
+    }
+
+    fn apply_launcher_size(&mut self, ctx: &Context) {
+        if self.in_settings || self.query.trim().is_empty() {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.launcher_size()));
+        self.position_window(ctx, false);
+        ctx.request_repaint();
+    }
+
+    fn prepare_preview(&mut self, ctx: &Context) {
+        if !self.preview_open {
+            return;
+        }
+        let Some(path) = self.selected_preview_path() else {
+            self.preview_cache = None;
+            self.preview_texture = None;
+            return;
+        };
+        if self
+            .preview_cache
+            .as_ref()
+            .map(|data| data.path != path)
+            .unwrap_or(true)
+        {
+            self.preview_cache = Some(preview::load(&path));
+            self.preview_texture = None;
+        }
+        if let Some(PreviewData {
+            kind: PreviewKind::Image { .. },
+            ..
+        }) = &self.preview_cache
+        {
+            let needs_texture = self
+                .preview_texture
+                .as_ref()
+                .map(|(cached, _)| cached != &path)
+                .unwrap_or(true);
+            if needs_texture {
+                if let Ok(image) = image::open(&path) {
+                    let rgba = image.to_rgba8();
+                    let (width, height) = rgba.dimensions();
+                    let max_width = PREVIEW_WIDTH - 24.0;
+                    let scale = (max_width / width as f32)
+                        .min(400.0 / height as f32)
+                        .min(1.0);
+                    let new_width = ((width as f32 * scale).round() as u32).max(1);
+                    let new_height = ((height as f32 * scale).round() as u32).max(1);
+                    let resized = image::imageops::resize(
+                        &rgba,
+                        new_width,
+                        new_height,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    let color =
+                        egui::ColorImage::from_rgba_unmultiplied([new_width as usize, new_height as usize], resized.as_raw());
+                    let texture = ctx.load_texture(
+                        format!("kestrel-preview:{}", path.display()),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.preview_texture = Some((path, texture));
+                }
+            }
+        }
+    }
+
     fn set_query(&mut self, ctx: &Context, query: &str) {
         self.query = query.to_string();
         self.selected = 0;
         self.scroll_to_selected = false;
         self.input_focus_pending = true;
+        self.action_palette = None;
         self.update_results(ctx);
         self.sync_launcher_size(ctx);
+        if self.preview_open && self.selected_preview_path().is_none() {
+            self.preview_open = false;
+            self.preview_cache = None;
+            self.preview_texture = None;
+            self.apply_launcher_size(ctx);
+        }
     }
 
     fn open_clipboard_history(&mut self, ctx: &Context) {
@@ -1051,6 +1473,7 @@ impl KestrelApp {
             .store(self.config.clipboard_enabled, Ordering::Relaxed);
         self.settings_hotkey = self.config.hotkey.clone();
         self.settings_roots = self.config.file_roots.join("\n");
+        self.autostart_enabled = autostart::enabled();
         if self.config.hotkey != old_hotkey {
             if let Err(error) = self.hotkey.register(&self.config.hotkey) {
                 self.global_notice = Some(error.clone());
@@ -1210,9 +1633,14 @@ impl KestrelApp {
         if self.config_dirty {
             let _ = self.save_config_now();
         }
-        // Keep the process in the taskbar/dock: iconify the native window
-        // instead of hiding it, so its taskbar button remains available.
-        // The launcher content is cleared and not repainted while minimized.
+        // The launcher content is cleared and not repainted while hidden.
+        // Minimizing (instead of hiding the native window) keeps the winit
+        // event loop repainting so tray/hotkey wake flags are processed; when
+        // "Hide window to tray" is enabled the taskbar tab is removed, so only
+        // the tray icon remains while idle.
+        if self.hide_taskbar {
+            crate::platform::tray::minimize_to_tray();
+        }
         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         self.hidden = true;
         self.hidden_focus_lost = ctx.input(|input| input.viewport().focused) != Some(true);
@@ -1222,6 +1650,10 @@ impl KestrelApp {
         self.section.clear();
         self.auto_hide_at = None;
         self.input_focus_pending = false;
+        self.preview_open = false;
+        self.preview_cache = None;
+        self.preview_texture = None;
+        self.action_palette = None;
     }
 
     fn show_window(&mut self, ctx: &Context) {
@@ -1232,9 +1664,16 @@ impl KestrelApp {
         self.query.clear();
         self.selected = 0;
         self.auto_hide_at = None;
+        self.preview_open = false;
+        self.preview_cache = None;
+        self.preview_texture = None;
+        self.action_palette = None;
         self.last_show_at = Instant::now();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        if self.hide_taskbar {
+            crate::platform::tray::set_taskbar_tab_visible(false);
+        }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
@@ -1255,7 +1694,11 @@ impl KestrelApp {
             return;
         }
         self.compact_window = compact;
-        let size = if compact { COMPACT_SIZE } else { LAUNCHER_SIZE };
+        let size = if compact {
+            COMPACT_SIZE
+        } else {
+            self.launcher_size()
+        };
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         self.position_window(ctx, false);
         ctx.request_repaint();
@@ -1267,6 +1710,9 @@ impl KestrelApp {
         self.hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        if self.hide_taskbar {
+            crate::platform::tray::set_taskbar_tab_visible(false);
+        }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
@@ -1317,6 +1763,8 @@ impl KestrelApp {
         self.settings_tab = tab;
         self.settings_message = None;
         self.confirm_remove = None;
+        self.hotkey_recording = false;
+        self.autostart_enabled = autostart::enabled();
         self.settings_hotkey = self.config.hotkey.clone();
         self.settings_roots = self.config.file_roots.join("\n");
         self.extension_json_input.clear();
@@ -1338,6 +1786,7 @@ impl KestrelApp {
         self.selected = 0;
         self.settings_message = None;
         self.confirm_remove = None;
+        self.hotkey_recording = false;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(COMPACT_SIZE));
         self.position_window(ctx, false);
         self.last_show_at = Instant::now();
@@ -1391,6 +1840,37 @@ impl KestrelApp {
             }
             return;
         }
+        if self.action_palette.is_some() {
+            let (close, enter, down, up, toggle) = ctx.input_mut(|input| {
+                let close = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                let down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                let up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                let toggle = input.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
+                (close, enter, down, up, toggle)
+            });
+            if close || toggle {
+                self.action_palette = None;
+                return;
+            }
+            let mut chosen = None;
+            if let Some(palette) = self.action_palette.as_mut() {
+                let count = palette.commands.len();
+                if count > 0 {
+                    if down {
+                        palette.selected = (palette.selected + 1) % count;
+                    } else if up {
+                        palette.selected = (palette.selected + count - 1) % count;
+                    } else if enter {
+                        chosen = palette.commands.get(palette.selected).copied();
+                    }
+                }
+            }
+            if let Some(command) = chosen {
+                self.execute_palette_command(ctx, command);
+            }
+            return;
+        }
         let actions = ctx.input_mut(|input| {
             // Evaluate in this exact order: more specific shortcuts must consume
             // their key event before the plain-key checks.
@@ -1400,6 +1880,8 @@ impl KestrelApp {
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 egui::Key::V,
             );
+            let palette = input.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
+            let preview = input.consume_key(egui::Modifiers::COMMAND, egui::Key::P);
             let escape = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let copy = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
                 || input.consume_key(egui::Modifiers::COMMAND, egui::Key::C);
@@ -1423,6 +1905,8 @@ impl KestrelApp {
                 up,
                 page_down,
                 page_up,
+                palette,
+                preview,
             }
         });
         if actions.quit
@@ -1437,6 +1921,8 @@ impl KestrelApp {
             || actions.up
             || actions.page_down
             || actions.page_up
+            || actions.palette
+            || actions.preview
         {
             self.auto_hide_at = None;
         }
@@ -1458,6 +1944,14 @@ impl KestrelApp {
             return;
         }
         if self.query.trim().is_empty() {
+            return;
+        }
+        if actions.palette {
+            self.open_action_palette();
+            return;
+        }
+        if actions.preview {
+            self.toggle_preview(ctx);
             return;
         }
         if actions.copy {
@@ -1497,6 +1991,39 @@ impl KestrelApp {
     }
 
     fn handle_settings_keys(&mut self, ctx: &Context) {
+        if self.hotkey_recording {
+            let pressed = ctx.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        return Some((*key, *modifiers));
+                    }
+                }
+                None
+            });
+            if let Some((key, modifiers)) = pressed {
+                if key == egui::Key::Escape {
+                    self.hotkey_recording = false;
+                    self.settings_message = Some(SettingsMessage {
+                        text: "Hotkey recording cancelled".into(),
+                        error: false,
+                    });
+                    return;
+                }
+                if let Some(spec) = format_recorded_hotkey(key, &modifiers) {
+                    self.hotkey_recording = false;
+                    self.settings_hotkey = spec;
+                    self.save_and_apply_hotkey(ctx);
+                    return;
+                }
+            }
+            return;
+        }
         let (quit, escape) = ctx.input_mut(|input| {
             let quit = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q);
             let escape = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
@@ -1584,6 +2111,12 @@ impl KestrelApp {
                         self.selected = 0;
                         self.scroll_to_selected = false;
                         self.auto_hide_at = None;
+                        self.action_palette = None;
+                        if self.query.trim().is_empty() {
+                            self.preview_open = false;
+                            self.preview_cache = None;
+                            self.preview_texture = None;
+                        }
                         self.update_results(ctx);
                         self.sync_launcher_size(ctx);
                     }
@@ -1689,11 +2222,34 @@ impl KestrelApp {
                     let footer_h = FOOTER_HEIGHT;
                     let scroll_h = (ui.available_height() - footer_h - 4.0).max(96.0);
                     let icon_textures = self.prepare_icon_textures(ctx);
+                    let preview_snapshot = if self.preview_open {
+                        self.preview_cache.clone().map(|data| {
+                            let texture = self
+                                .preview_texture
+                                .as_ref()
+                                .map(|(_, texture)| texture.id());
+                            (data, texture)
+                        })
+                    } else {
+                        None
+                    };
+                    let preview_width = if self.preview_open {
+                        PREVIEW_WIDTH + 12.0
+                    } else {
+                        0.0
+                    };
+                    let list_width = (width - preview_width).max(320.0);
                     let mouse_active = ctx.input(|input| input.pointer.delta() != Vec2::ZERO);
                     let mut hovered_index: Option<usize> = None;
                     let selected_index = self.selected;
                     let scroll_to_selected = self.scroll_to_selected;
                     let results_snapshot: Vec<LauncherItem> = self.results.clone();
+                    ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(list_width, scroll_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
                     ScrollArea::vertical()
                         .id_salt("kestrel_results")
                         .auto_shrink([false, false])
@@ -1839,6 +2395,16 @@ impl KestrelApp {
                                 }
                             }
                         });
+                        },
+                    );
+                    if self.preview_open {
+                        if let Some((data, texture)) = &preview_snapshot {
+                            ui_preview_panel(ui, theme, scroll_h, data, *texture);
+                        } else {
+                            ui_preview_placeholder(ui, theme, scroll_h);
+                        }
+                    }
+                    });
                     if let Some(index) = hovered_index {
                         self.selected = index;
                     }
@@ -1849,9 +2415,9 @@ impl KestrelApp {
                     {
                         let painter = ui.painter().clone();
                         let hints = if cfg!(target_os = "macos") {
-                            "↑↓  ·  Enter Open  ·  Option+Enter Reveal  ·  Cmd+Enter Copy  ·  Tab Complete  ·  Esc Hide"
+                            "↑↓  ·  Enter Open  ·  Option+Enter Reveal  ·  Cmd+Enter Copy  ·  Cmd+K Actions  ·  Cmd+P Preview  ·  Esc Hide"
                         } else {
-                            "↑↓  ·  Enter Open  ·  Alt+Enter Reveal  ·  Ctrl+Enter Copy  ·  Tab Complete  ·  Esc Hide"
+                            "↑↓  ·  Enter Open  ·  Alt+Enter Reveal  ·  Ctrl+Enter Copy  ·  Ctrl+K Actions  ·  Ctrl+P Preview  ·  Esc Hide"
                         };
                         painter.text(
                             Pos2::new(footer_rect.left() + 2.0, footer_rect.center().y),
@@ -1896,6 +2462,76 @@ impl KestrelApp {
             });
         if panel_rect.is_positive() {
             self.paint_overlays(ctx, theme, panel_rect);
+        }
+    }
+
+    fn ui_action_palette(&mut self, ctx: &Context, theme: &Theme) {
+        if self.action_palette.is_none() {
+            return;
+        }
+        let mut chosen: Option<PaletteCommand> = None;
+        egui::Area::new(Id::new("kestrel_action_palette"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(theme.surface)
+                    .stroke(Stroke::new(1.0_f32, theme.accent_border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(14))
+                    .shadow(theme.shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(290.0);
+                        let Some(palette) = self.action_palette.as_ref() else {
+                            return;
+                        };
+                        ui.label(
+                            RichText::new(truncate_chars(&palette.item.title, 40))
+                                .font(theme::bold(13.5))
+                                .color(theme.text),
+                        );
+                        ui.label(
+                            RichText::new("Actions · ↑↓ select · Enter run · Esc close")
+                                .font(egui::FontId::proportional(10.5))
+                                .color(theme.muted),
+                        );
+                        ui.add_space(8.0);
+                        for (index, command) in palette.commands.iter().enumerate() {
+                            let selected = index == palette.selected;
+                            let text_color = if selected {
+                                theme.on_accent
+                            } else {
+                                theme.text
+                            };
+                            let button = Button::new(
+                                RichText::new(command.label(palette.pinned))
+                                    .font(if selected {
+                                        theme::bold(12.5)
+                                    } else {
+                                        egui::FontId::proportional(12.5)
+                                    })
+                                    .color(text_color),
+                            )
+                            .fill(if selected {
+                                theme.accent
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if selected {
+                                Stroke::new(1.0_f32, theme.accent_border)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(290.0, 32.0));
+                            if ui.add(button).clicked() {
+                                chosen = Some(*command);
+                            }
+                        }
+                    });
+            });
+        if let Some(command) = chosen {
+            self.execute_palette_command(ctx, command);
         }
     }
 
@@ -2355,8 +2991,26 @@ impl KestrelApp {
                 {
                     self.settings_hotkey = Config::default().hotkey;
                 }
+                let record_label = if self.hotkey_recording {
+                    "Recording…"
+                } else {
+                    "Record shortcut"
+                };
+                if ui
+                    .add(Button::new(record_label).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .clicked()
+                {
+                    self.hotkey_recording = !self.hotkey_recording;
+                }
             });
             ui.add_space(6.0);
+            if self.hotkey_recording {
+                settings_hint(
+                    ui,
+                    theme,
+                    "Press the new key combination now (for example Ctrl+Shift+K). Press Esc to cancel.",
+                );
+            }
             settings_hint(
                 ui,
                 theme,
@@ -2370,6 +3024,187 @@ impl KestrelApp {
             self.save_and_apply_hotkey(ctx);
         }
 
+        let mut startup_value = self.autostart_enabled;
+        let mut startup_changed = false;
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Startup");
+            startup_changed = settings_toggle_row(
+                ui,
+                theme,
+                "Launch at login",
+                "Start Kestrel automatically when you sign in. Uses the Windows Run key, a freedesktop autostart entry or a macOS LaunchAgent.",
+                &mut startup_value,
+            );
+        });
+        if startup_changed {
+            match autostart::set_enabled(startup_value) {
+                Ok(()) => {
+                    self.autostart_enabled = autostart::enabled();
+                    self.settings_message = Some(SettingsMessage {
+                        text: if self.autostart_enabled {
+                            "Kestrel will start when you sign in".into()
+                        } else {
+                            "Kestrel will no longer start automatically".into()
+                        },
+                        error: false,
+                    });
+                }
+                Err(error) => {
+                    self.autostart_enabled = autostart::enabled();
+                    self.settings_message = Some(SettingsMessage {
+                        text: error,
+                        error: true,
+                    });
+                }
+            }
+        }
+
+        let mut shortcuts_changed = false;
+        let mut add_alias = false;
+        let mut remove_alias: Option<usize> = None;
+        let mut remove_favorite: Option<usize> = None;
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Aliases & favorites");
+            settings_hint(
+                ui,
+                theme,
+                "Aliases appear when you type their keyword (for example `docs` or `gh q {query}`); `{query}` is replaced with the text after the keyword. Pin any result to favorites with Ctrl+K in the launcher.",
+            );
+            ui.add_space(6.0);
+            let alias_count = self.config.aliases.len();
+            for index in 0..alias_count {
+                let alias = &mut self.config.aliases[index];
+                let kind = AliasActionKind::of(&alias.action);
+                let target = AliasActionKind::target_text(&alias.action);
+                let mut new_kind = kind;
+                let mut new_target = target.clone();
+                Frame::NONE
+                    .fill(theme.surface_alt)
+                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .outer_margin(Margin::symmetric(0, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_sized(
+                                [150.0, CONTROL_HEIGHT],
+                                TextEdit::singleline(&mut alias.name)
+                                    .id(Id::new(("alias_name", index)))
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
+                                    .hint_text("Name"),
+                            );
+                            ui.add_sized(
+                                [90.0, CONTROL_HEIGHT],
+                                TextEdit::singleline(&mut alias.keyword)
+                                    .id(Id::new(("alias_keyword", index)))
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
+                                    .hint_text("keyword"),
+                            );
+                            egui::ComboBox::from_id_salt(("alias_kind", index))
+                                .selected_text(kind.label())
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    for option in AliasActionKind::ALL {
+                                        ui.selectable_value(&mut new_kind, option, option.label());
+                                    }
+                                });
+                            if ui
+                                .add(Button::new("Remove").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                                .clicked()
+                            {
+                                remove_alias = Some(index);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let target_width = ui.available_width();
+                            ui.add_sized(
+                                [target_width, CONTROL_HEIGHT],
+                                TextEdit::singleline(&mut new_target)
+                                    .id(Id::new(("alias_target", index)))
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
+                                    .hint_text(
+                                        "Target: path, URL, app name, text, command or extension:command",
+                                    ),
+                            );
+                        });
+                        if new_kind != kind || new_target != target {
+                            alias.action = new_kind.build(&new_target);
+                            shortcuts_changed = true;
+                        }
+                    });
+            }
+            if ui
+                .add(Button::new("Add alias").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                .clicked()
+            {
+                add_alias = true;
+            }
+            if !self.config.favorites.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Favorites")
+                        .font(theme::bold(11.0))
+                        .color(theme.faint),
+                );
+                for (index, favorite) in self.config.favorites.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(truncate_chars(&favorite.title, 32))
+                                .font(egui::FontId::proportional(12.5))
+                                .color(theme.text),
+                        );
+                        ui.label(
+                            RichText::new(truncate_chars(
+                                &AliasActionKind::target_text(&favorite.action),
+                                42,
+                            ))
+                            .font(egui::FontId::proportional(11.0))
+                            .color(theme.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(Button::new("Remove").min_size(Vec2::new(0.0, 26.0)))
+                                .clicked()
+                            {
+                                remove_favorite = Some(index);
+                            }
+                        });
+                    });
+                }
+            }
+        });
+        if let Some(index) = remove_alias {
+            if index < self.config.aliases.len() {
+                self.config.aliases.remove(index);
+                shortcuts_changed = true;
+            }
+        }
+        if let Some(index) = remove_favorite {
+            if index < self.config.favorites.len() {
+                self.config.favorites.remove(index);
+                shortcuts_changed = true;
+            }
+        }
+        if add_alias {
+            self.config.aliases.push(Alias {
+                name: "New alias".into(),
+                keyword: "alias".into(),
+                action: ShortcutAction::Path {
+                    path: "~/".into(),
+                },
+            });
+            shortcuts_changed = true;
+        }
+        if shortcuts_changed {
+            self.mark_config_dirty();
+            self.update_results(ctx);
+        }
+
         let mut changed = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Window");
@@ -2379,6 +3214,17 @@ impl KestrelApp {
                 "Hide when switching apps",
                 "Automatically hide the launcher when another application gets focus.",
                 &mut self.config.hide_on_blur,
+            );
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Hide window to tray",
+                if self.tray_available {
+                    "Give Kestrel no taskbar button; when idle only the tray icon remains, and the tray icon, global hotkey or `kestrel --show` brings the window back. Restart Kestrel to apply."
+                } else {
+                    "The system tray icon is unavailable in this session, so the window stays in the taskbar instead."
+                },
+                &mut self.config.hide_to_tray,
             );
         });
         settings_card(ui, theme, |ui| {
@@ -2785,10 +3631,17 @@ impl KestrelApp {
                     )
                 },
             );
+            changed |= settings_toggle_row(
+                ui,
+                theme,
+                "Auto-paste after copy",
+                "After Enter copies a result or clipboard item, send the platform paste shortcut to the previously focused app. macOS may request Accessibility permission; Linux needs xdotool or ydotool.",
+                &mut self.config.auto_paste,
+            );
             settings_hint(
                 ui,
                 theme,
-                "Clipboard recording is opt-in and off by default. Data stays on this device in clipboard.json; no images or binaries are stored.",
+                "Clipboard recording is opt-in and off by default. Data stays on this device in clipboard.json; images are cached as PNG in clip-images/ and file lists are stored as paths.",
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2822,6 +3675,7 @@ impl KestrelApp {
         }
         if clear_history {
             self.clipboard.clear();
+            self.clipboard.cleanup_images();
             let _ = self.clipboard.save();
             self.settings_message = Some(SettingsMessage {
                 text: "Clipboard history cleared".into(),
@@ -3397,6 +4251,12 @@ impl KestrelApp {
 
     fn post_frame(&mut self, ctx: &Context) {
         let now = Instant::now();
+        if self.hide_taskbar && !self.taskbar_style_applied && !self.hidden {
+            self.taskbar_style_applied = crate::platform::tray::set_taskbar_tab_visible(false);
+            if !self.taskbar_style_applied {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         if self.config_dirty {
             let age = now.duration_since(self.config_dirty_since);
             if age >= Duration::from_millis(350) {
@@ -3532,6 +4392,10 @@ impl eframe::App for KestrelApp {
                 // window manager. Treat it as a fresh launcher invocation.
                 self.show_window(ctx);
             } else {
+                if self.hide_taskbar {
+                    // Minimizing can make Explorer recreate the taskbar tab.
+                    crate::platform::tray::set_taskbar_tab_visible(false);
+                }
                 return;
             }
         }
@@ -3564,7 +4428,11 @@ impl eframe::App for KestrelApp {
         if self.in_settings {
             self.ui_settings(ctx, &theme);
         } else {
+            self.prepare_preview(ctx);
             self.ui_launcher(ctx, &theme);
+            if self.action_palette.is_some() {
+                self.ui_action_palette(ctx, &theme);
+            }
         }
         self.post_frame(ctx);
     }
@@ -3583,6 +4451,323 @@ impl eframe::App for KestrelApp {
 // ---------------------------------------------------------------------------
 // Small UI helpers
 // ---------------------------------------------------------------------------
+
+fn ui_preview_placeholder(ui: &mut Ui, theme: &Theme, height: f32) {
+    Frame::NONE
+        .fill(theme.surface_alt)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(PREVIEW_WIDTH);
+            ui.set_min_height((height - 24.0).max(120.0));
+            ui.set_max_height(height);
+            ui.label(
+                RichText::new("PREVIEW")
+                    .font(theme::bold(10.0))
+                    .color(theme.faint),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Select a file, folder, image or clipboard item to preview it here.")
+                    .font(egui::FontId::proportional(11.5))
+                    .color(theme.muted),
+            );
+        });
+}
+
+fn ui_preview_panel(
+    ui: &mut Ui,
+    theme: &Theme,
+    height: f32,
+    data: &PreviewData,
+    texture: Option<egui::TextureId>,
+) {
+    Frame::NONE
+        .fill(theme.surface_alt)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(PREVIEW_WIDTH);
+            ui.set_min_height((height - 24.0).max(120.0));
+            ui.set_max_height(height);
+            ui.label(
+                RichText::new("PREVIEW")
+                    .font(theme::bold(10.0))
+                    .color(theme.faint),
+            );
+            ui.label(
+                RichText::new(truncate_chars(&data.title, 36))
+                    .font(theme::bold(13.5))
+                    .color(theme.text),
+            );
+            ui.label(
+                RichText::new(truncate_chars(&data.meta, 52))
+                    .font(egui::FontId::proportional(10.5))
+                    .color(theme.muted),
+            );
+            ui.add_space(4.0);
+            ui.separator();
+            ScrollArea::vertical()
+                .id_salt("kestrel_preview_scroll")
+                .auto_shrink([false, false])
+                .max_height((height - 92.0).max(80.0))
+                .show(ui, |ui| match &data.kind {
+                    PreviewKind::Text { content, truncated } => {
+                        if content.trim().is_empty() {
+                            ui.label(
+                                RichText::new("(empty file)")
+                                    .font(egui::FontId::proportional(11.5))
+                                    .color(theme.muted),
+                            );
+                        } else {
+                            ui.add(egui::Label::new(
+                                RichText::new(content.as_str())
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(theme.text),
+                            ));
+                        }
+                        if *truncated {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("… preview truncated")
+                                    .font(egui::FontId::proportional(10.5))
+                                    .color(theme.faint),
+                            );
+                        }
+                    }
+                    PreviewKind::Image {
+                        width,
+                        height: image_height,
+                    } => {
+                        if let Some(texture) = texture {
+                            let max_w = PREVIEW_WIDTH - 24.0;
+                            let max_h = (height - 130.0).max(80.0);
+                            let scale = (max_w / *width as f32)
+                                .min(max_h / *image_height as f32)
+                                .min(1.0);
+                            let size = Vec2::new(
+                                (*width as f32 * scale).max(1.0),
+                                (*image_height as f32 * scale).max(1.0),
+                            );
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            ui.painter().image(
+                                texture,
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Could not decode this image")
+                                    .font(egui::FontId::proportional(11.5))
+                                    .color(theme.muted),
+                            );
+                        }
+                    }
+                    PreviewKind::Directory { entries, total } => {
+                        if entries.is_empty() {
+                            ui.label(
+                                RichText::new("(empty folder)")
+                                    .font(egui::FontId::proportional(11.5))
+                                    .color(theme.muted),
+                            );
+                        }
+                        for entry in entries {
+                            ui.label(
+                                RichText::new(entry.as_str())
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(theme.text),
+                            );
+                        }
+                        if *total > entries.len() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "… and {} more",
+                                    total.saturating_sub(entries.len())
+                                ))
+                                .font(egui::FontId::proportional(10.5))
+                                .color(theme.faint),
+                            );
+                        }
+                    }
+                    PreviewKind::Binary => {
+                        ui.label(
+                            RichText::new("No text preview is available for this file type.")
+                                .font(egui::FontId::proportional(11.5))
+                                .color(theme.muted),
+                        );
+                    }
+                });
+        });
+}
+
+/// Whether the main window should be created without a taskbar button so the
+/// tray icon is the only persistent launcher affordance.
+pub fn hide_to_tray_enabled(config_flag: bool, tray_platform: bool, wayland_session: bool) -> bool {
+    // Wayland activation tokens restore the existing surface reliably when it is
+    // minimized through the compositor; keep the taskbar path on Wayland for now.
+    config_flag && tray_platform && !wayland_session
+}
+
+fn can_preview_item(item: &LauncherItem) -> bool {
+    item.path.is_some()
+        && matches!(
+            item.kind,
+            ItemKind::File | ItemKind::Folder | ItemKind::Clipboard
+        )
+}
+
+fn shortcut_from_item(item: &LauncherItem) -> Option<ShortcutAction> {
+    match &item.action {
+        Action::OpenPath(path) => Some(ShortcutAction::Path {
+            path: path.display().to_string(),
+        }),
+        Action::OpenUrl(url) => Some(ShortcutAction::Url { url: url.clone() }),
+        Action::CopyText(text) => Some(ShortcutAction::Copy { text: text.clone() }),
+        Action::RunShell(command) => Some(ShortcutAction::Shell {
+            command: command.clone(),
+        }),
+        Action::Launch(spec) => Some(ShortcutAction::Launch {
+            program: spec.program.clone(),
+            args: spec.args.clone(),
+            cwd: spec.cwd.as_ref().map(|cwd| cwd.display().to_string()),
+        }),
+        Action::ExtensionCommand {
+            extension_id,
+            command_id,
+            args,
+            keyword,
+        } => Some(ShortcutAction::Extension {
+            extension_id: extension_id.clone(),
+            command_id: command_id.clone(),
+            args: args.clone(),
+            keyword: keyword.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn key_token(key: egui::Key) -> Option<&'static str> {
+    use egui::Key;
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::F13 => "F13",
+        Key::F14 => "F14",
+        Key::F15 => "F15",
+        Key::F16 => "F16",
+        Key::F17 => "F17",
+        Key::F18 => "F18",
+        Key::F19 => "F19",
+        Key::F20 => "F20",
+        Key::F21 => "F21",
+        Key::F22 => "F22",
+        Key::F23 => "F23",
+        Key::F24 => "F24",
+        Key::Space => "Space",
+        Key::Enter => "Enter",
+        Key::Tab => "Tab",
+        Key::Backspace => "Backspace",
+        Key::Escape => "Escape",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::Insert => "Insert",
+        Key::Delete => "Delete",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Slash => "Slash",
+        Key::Backslash => "Backslash",
+        Key::Semicolon => "Semicolon",
+        Key::Quote => "Quote",
+        Key::Backtick => "Backquote",
+        Key::Minus => "Minus",
+        Key::Equals => "Equal",
+        Key::OpenBracket => "BracketLeft",
+        Key::CloseBracket => "BracketRight",
+        _ => return None,
+    })
+}
+
+/// Turn a recorded egui key press into Kestrel's `Ctrl+Shift+K` spelling.
+fn format_recorded_hotkey(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
+    let name = key_token(key)?;
+    let mut parts = Vec::new();
+    if cfg!(target_os = "macos") {
+        if modifiers.mac_cmd || modifiers.command {
+            parts.push("Cmd".to_string());
+        }
+        if modifiers.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+    } else if modifiers.ctrl || modifiers.command {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    if modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    if parts.is_empty() && !name.starts_with('F') {
+        return None;
+    }
+    parts.push(name.to_string());
+    Some(parts.join("+"))
+}
 
 fn settings_card<R>(ui: &mut Ui, theme: &Theme, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::NONE
@@ -4068,7 +5253,13 @@ fn round_icon_corners(image: &mut image::RgbaImage, radius: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{toggle_should_hide, tray_toggle_should_hide};
+    use super::{
+        format_recorded_hotkey, hide_to_tray_enabled, shortcut_from_item, toggle_should_hide,
+        tray_toggle_should_hide, AliasActionKind,
+    };
+    use crate::config::ShortcutAction;
+    use crate::model::{Action, ItemKind, LauncherItem};
+    use eframe::egui::Modifiers;
 
     #[test]
     fn hotkey_and_tray_toggle_raise_before_hiding() {
@@ -4086,5 +5277,73 @@ mod tests {
         assert!(tray_toggle_should_hide(false, None));
         assert!(!tray_toggle_should_hide(true, None));
         assert!(!tray_toggle_should_hide(false, Some(true)));
+    }
+
+    #[test]
+    fn hide_to_tray_requires_tray_platform_and_non_wayland() {
+        assert!(hide_to_tray_enabled(true, true, false));
+        assert!(!hide_to_tray_enabled(false, true, false));
+        assert!(!hide_to_tray_enabled(true, false, false));
+        assert!(!hide_to_tray_enabled(true, true, true));
+    }
+
+    #[test]
+    fn records_hotkeys_from_egui_modifiers() {
+        let mut modifiers = Modifiers::CTRL;
+        modifiers.shift = true;
+        let spec = format_recorded_hotkey(eframe::egui::Key::K, &modifiers).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(spec, "Cmd+Shift+K");
+        } else {
+            assert_eq!(spec, "Ctrl+Shift+K");
+        }
+        assert!(format_recorded_hotkey(eframe::egui::Key::A, &Modifiers::NONE).is_none());
+        assert_eq!(
+            format_recorded_hotkey(eframe::egui::Key::F9, &Modifiers::NONE).as_deref(),
+            Some("F9")
+        );
+    }
+
+    #[test]
+    fn alias_target_builds_each_action_kind() {
+        for (kind, target) in [
+            (AliasActionKind::Path, "~/docs"),
+            (AliasActionKind::Url, "https://example.com"),
+            (AliasActionKind::App, "Terminal"),
+            (AliasActionKind::Copy, "hello"),
+            (AliasActionKind::Shell, "ls -la"),
+            (AliasActionKind::Launch, "/usr/bin/foo --bar"),
+            (AliasActionKind::Extension, "ai.deepseek:open"),
+        ] {
+            let action = kind.build(target);
+            assert!(!action.is_blank());
+            assert_eq!(AliasActionKind::of(&action), kind);
+            assert_eq!(AliasActionKind::target_text(&action), target);
+        }
+    }
+
+    #[test]
+    fn shortcut_from_item_covers_pinnable_actions() {
+        let item = LauncherItem::new(
+            "file:/tmp/a",
+            "a",
+            "/tmp/a",
+            ItemKind::File,
+            Action::OpenPath("/tmp/a".into()),
+        );
+        assert_eq!(
+            shortcut_from_item(&item),
+            Some(ShortcutAction::Path {
+                path: "/tmp/a".into()
+            })
+        );
+        let settings = LauncherItem::new(
+            "settings",
+            "Settings",
+            "",
+            ItemKind::Setting,
+            Action::Settings(None),
+        );
+        assert!(shortcut_from_item(&settings).is_none());
     }
 }

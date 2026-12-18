@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -10,11 +15,46 @@ use crate::util::{atomic_write, truncate_bytes};
 
 const MAX_CLIP_BYTES: usize = 200_000;
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipKind {
+    #[default]
+    Text,
+    Image,
+    Files,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Clip {
+    #[serde(default)]
+    pub kind: ClipKind,
+    #[serde(default)]
     pub text: String,
+    /// File name inside `data/clip-images` for image clips.
+    #[serde(default)]
+    pub image: Option<String>,
     #[serde(default)]
     pub copied_at: u64,
+}
+
+impl Clip {
+    pub fn files(&self) -> Vec<String> {
+        if self.kind != ClipKind::Files {
+            return Vec::new();
+        }
+        self.text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn image_path(&self) -> Option<PathBuf> {
+        self.image
+            .as_deref()
+            .map(|name| paths::clipboard_images_dir().join(name))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -47,14 +87,73 @@ impl ClipboardHistory {
         } else {
             text
         };
-        self.items.retain(|clip| clip.text != text);
-        self.items.insert(
-            0,
+        self.insert(
             Clip {
+                kind: ClipKind::Text,
                 text,
+                image: None,
                 copied_at: now,
             },
-        );
+            now,
+            limit,
+            retention_days,
+        )
+    }
+
+    pub fn add_image(
+        &mut self,
+        file_name: String,
+        now: u64,
+        limit: usize,
+        retention_days: u32,
+    ) -> bool {
+        if file_name.is_empty() {
+            return false;
+        }
+        self.insert(
+            Clip {
+                kind: ClipKind::Image,
+                text: String::new(),
+                image: Some(file_name),
+                copied_at: now,
+            },
+            now,
+            limit,
+            retention_days,
+        )
+    }
+
+    pub fn add_files(
+        &mut self,
+        files: Vec<String>,
+        now: u64,
+        limit: usize,
+        retention_days: u32,
+    ) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        let text = files.join("\n");
+        self.insert(
+            Clip {
+                kind: ClipKind::Files,
+                text,
+                image: None,
+                copied_at: now,
+            },
+            now,
+            limit,
+            retention_days,
+        )
+    }
+
+    fn insert(&mut self, clip: Clip, now: u64, limit: usize, retention_days: u32) -> bool {
+        self.items.retain(|existing| {
+            !(existing.kind == clip.kind
+                && existing.text == clip.text
+                && existing.image == clip.image)
+        });
+        self.items.insert(0, clip);
         self.enforce(now, limit, retention_days);
         true
     }
@@ -74,25 +173,87 @@ impl ClipboardHistory {
     pub fn clear(&mut self) {
         self.items.clear();
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Delete cached images that no longer belong to a history entry.
+    pub fn cleanup_images(&self) {
+        let dir = paths::clipboard_images_dir();
+        let keep: std::collections::HashSet<&str> = self
+            .items
+            .iter()
+            .filter_map(|clip| clip.image.as_deref())
+            .collect();
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !keep.contains(name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Clipboard monitor events. Images are PNG-encoded on the watcher thread so the
+/// UI thread only performs a bounded file write.
+#[derive(Clone, Debug)]
+pub enum ClipEvent {
+    Text(String),
+    Image {
+        file_name: String,
+        png: Vec<u8>,
+    },
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn sample_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= 8192 {
+        bytes.hash(&mut hasher);
+    } else {
+        bytes[..4096].hash(&mut hasher);
+        let mid = bytes.len() / 2;
+        bytes[mid..mid + 4096].hash(&mut hasher);
+        bytes[bytes.len() - 4096..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba.to_vec())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .ok()?;
+    Some(cursor.into_inner())
+}
 
 /// Start the background clipboard watcher. It only touches the clipboard while
 /// `enabled` is true, and never blocks the UI thread.
 pub fn spawn_monitor(
     enabled: Arc<AtomicBool>,
     wake: Wake,
-) -> (JoinHandle<()>, crossbeam_channel::Receiver<String>) {
+) -> (JoinHandle<()>, crossbeam_channel::Receiver<ClipEvent>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let handle = thread::Builder::new()
         .name("kestrel-clipboard".into())
         .spawn(move || {
             let mut clipboard: Option<arboard::Clipboard> = None;
-            let mut last_seen: Option<String> = None;
+            let mut last_seen_text: Option<String> = None;
+            let mut last_seen_image: Option<u64> = None;
             loop {
                 if !enabled.load(Ordering::Relaxed) {
-                    last_seen = None;
+                    last_seen_text = None;
+                    last_seen_image = None;
                     thread::sleep(Duration::from_millis(400));
                     continue;
                 }
@@ -108,15 +269,33 @@ pub fn spawn_monitor(
                 if let Some(instance) = clipboard.as_mut() {
                     match instance.get_text() {
                         Ok(text) => {
-                            if !text.is_empty() && last_seen.as_deref() != Some(text.as_str()) {
-                                last_seen = Some(text.clone());
-                                let _ = tx.send(text);
+                            if !text.is_empty() && last_seen_text.as_deref() != Some(text.as_str()) {
+                                last_seen_text = Some(text.clone());
+                                last_seen_image = None;
+                                let _ = tx.send(ClipEvent::Text(text));
                                 wake();
                             }
                         }
                         Err(_) => {
-                            // The clipboard may hold an image or be owned by another
-                            // process. Nothing to record; retry on the next tick.
+                            match instance.get_image() {
+                                Ok(image) => {
+                                    let hash = sample_hash(&image.bytes);
+                                    if last_seen_image != Some(hash) {
+                                        last_seen_image = Some(hash);
+                                        last_seen_text = None;
+                                        if let Some(png) =
+                                            encode_png(image.width, image.height, &image.bytes)
+                                        {
+                                            let file_name = format!("clip-{hash:016x}.png");
+                                            let _ = tx.send(ClipEvent::Image { file_name, png });
+                                            wake();
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    // Empty clipboard or a format arboard cannot read.
+                                }
+                            }
                         }
                     }
                 }
@@ -125,6 +304,258 @@ pub fn spawn_monitor(
         })
         .expect("spawn clipboard monitor");
     (handle, rx)
+}
+
+/// Recognise copied file lists (file:// URIs or one absolute existing path per
+/// line). Returns `None` for ordinary text.
+pub fn parse_file_list(text: &str) -> Option<Vec<String>> {
+    let mut files = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let path = if let Some(rest) = line.strip_prefix("file://") {
+            let decoded = percent_decode(rest.trim_start_matches("localhost"));
+            let decoded = decoded.strip_prefix('/').unwrap_or(&decoded);
+            // Keep POSIX absolute paths; Windows URIs look like /C:/...
+            if cfg!(windows) {
+                PathBuf::from(decoded)
+            } else {
+                PathBuf::from("/").join(decoded)
+            }
+        } else {
+            let path = PathBuf::from(line);
+            if !path.is_absolute() {
+                return None;
+            }
+            path
+        };
+        if !path.exists() {
+            return None;
+        }
+        files.push(path.display().to_string());
+    }
+    if files.is_empty() || files.len() > 500 {
+        return None;
+    }
+    Some(files)
+}
+
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high << 4 | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Write PNG bytes for a captured image into the clipboard image cache.
+pub fn store_image(file_name: &str, png: &[u8]) -> Result<PathBuf, String> {
+    let dir = paths::clipboard_images_dir();
+    fs::create_dir_all(&dir).map_err(|error| format!("Could not create image cache: {error}"))?;
+    let safe_name: String = file_name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .collect();
+    let path = dir.join(if safe_name.is_empty() {
+        "clip.png".to_string()
+    } else {
+        safe_name
+    });
+    if !path.exists() {
+        fs::write(&path, png).map_err(|error| format!("Could not save clipboard image: {error}"))?;
+    }
+    Ok(path)
+}
+
+pub fn set_image_from_file(handle: &mut arboard::Clipboard, path: &Path) -> Result<(), String> {
+    let image = image::open(path)
+        .map_err(|error| format!("Could not read image {}: {error}", path.display()))?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    handle
+        .set_image(arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: Cow::Owned(image.into_raw()),
+        })
+        .map_err(|error| format!("Could not write image to clipboard: {error}"))
+}
+
+/// Copy a file list to the system clipboard. Platforms with a native file-list
+/// clipboard format use it; the Linux fallback writes newline-separated paths.
+pub fn copy_files(
+    handle: &mut Option<arboard::Clipboard>,
+    files: &[PathBuf],
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Err("No files to copy".into());
+    }
+    let _ = handle;
+    #[cfg(windows)]
+    {
+        let paths = files
+            .iter()
+            .map(|path| format!("'{}'", path.display().to_string().replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!("Set-Clipboard -LiteralPath @({paths})");
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("powershell");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.creation_flags(0x0800_0000);
+        let status = command
+            .status()
+            .map_err(|error| format!("Could not copy files to clipboard: {error}"))?;
+        if !status.success() {
+            return Err("PowerShell could not copy the file list to the clipboard".into());
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let items = files
+            .iter()
+            .map(|path| {
+                format!(
+                    "POSIX file \"{}\"",
+                    path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let script = format!("set the clipboard to {{{items}}}");
+        let status = Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map_err(|error| format!("Could not copy files to clipboard: {error}"))?;
+        if !status.success() {
+            return Err("osascript could not copy the file list to the clipboard".into());
+        }
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = handle;
+        let text = files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return set_text(handle, &text);
+    }
+    #[allow(unreachable_code)]
+    Err("Copying file lists is not supported on this platform".into())
+}
+
+pub fn set_text(handle: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
+    if handle.is_none() {
+        *handle = arboard::Clipboard::new().ok();
+    }
+    let Some(handle) = handle.as_mut() else {
+        return Err("Clipboard is unavailable on this desktop session".into());
+    };
+    handle
+        .set_text(text.to_string())
+        .map_err(|error| format!("Could not write to clipboard: {error}"))
+}
+
+/// Send a native paste keystroke to the previously focused application.
+pub fn simulate_paste() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+        };
+        fn key(vk: u16, up: bool) -> INPUT {
+            let mut input: INPUT = unsafe { std::mem::zeroed() };
+            input.r#type = INPUT_KEYBOARD;
+            input.Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            input
+        }
+        let inputs = [
+            key(VK_CONTROL, false),
+            key(VK_V, false),
+            key(VK_V, true),
+            key(VK_CONTROL, true),
+        ];
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if sent == inputs.len() as u32 {
+            return Ok(());
+        }
+        return Err("SendInput could not synthesize Ctrl+V".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to keystroke \"v\" using command down",
+            ])
+            .status()
+            .map_err(|error| format!("Could not send paste keystroke: {error}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(
+            "Could not paste automatically; grant Accessibility permission to Kestrel".into(),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use crate::platform::open::command_exists;
+        if command_exists("ydotool") {
+            let status = Command::new("ydotool")
+                .args(["key", "29:1", "47:1", "47:0", "29:0"])
+                .status();
+            if status.is_ok_and(|status| status.success()) {
+                return Ok(());
+            }
+        }
+        if command_exists("xdotool") {
+            let status = Command::new("xdotool")
+                .args(["key", "--clearmodifiers", "ctrl+v"])
+                .status();
+            if status.is_ok_and(|status| status.success()) {
+                return Ok(());
+            }
+        }
+        return Err("Auto-paste needs ydotool (Wayland) or xdotool (X11)".into());
+    }
+    #[allow(unreachable_code)]
+    Err("Auto-paste is not supported on this platform".into())
 }
 
 #[cfg(test)]
@@ -150,5 +581,30 @@ mod tests {
         history.enforce(2 * 86_400 + 10, 10, 1);
         assert_eq!(history.items.len(), 1);
         assert_eq!(history.items[0].text, "new");
+    }
+
+    #[test]
+    fn image_and_file_clips_are_kept_apart() {
+        let mut history = ClipboardHistory::default();
+        assert!(history.add_image("clip-1.png".into(), 1, 10, 0));
+        assert!(history.add_files(vec!["/tmp/a".into()], 2, 10, 0));
+        assert_eq!(history.items[0].kind, ClipKind::Files);
+        assert_eq!(history.items[0].files(), vec!["/tmp/a".to_string()]);
+        assert_eq!(history.items[1].kind, ClipKind::Image);
+        assert!(history.add_image("clip-1.png".into(), 3, 10, 0));
+        assert_eq!(history.items.len(), 2, "same image must dedupe");
+        assert_eq!(history.items[0].kind, ClipKind::Image);
+        assert_eq!(history.items[1].kind, ClipKind::Files);
+    }
+
+    #[test]
+    fn file_list_detection_requires_existing_absolute_paths() {
+        let temp = std::env::temp_dir().join("kestrel-clipboard-test.txt");
+        fs::write(&temp, "hello").unwrap();
+        let text = temp.display().to_string();
+        assert_eq!(parse_file_list(&text), Some(vec![text.clone()]));
+        assert!(parse_file_list("just some text").is_none());
+        assert!(parse_file_list(&format!("{text}\nrelative/path")).is_none());
+        let _ = fs::remove_file(&temp);
     }
 }

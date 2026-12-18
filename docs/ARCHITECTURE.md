@@ -41,8 +41,9 @@ KestrelApp（主线程，egui 事件循环）
 - `>`：shell 命令；
 - `open` / `find`：文件索引（`find` 在主操作中调用文件管理器定位）；
 - 剪贴板关键字、片段关键字、`settings`/`preferences`；
-- 内置系统命令、网页搜索关键字；
-- 普通查询：计算器结果（最高分）→ 应用 → 文件 → 回退网页搜索。
+- 内置系统命令、别名关键字（`{query}` 模板替换）、网页搜索关键字；
+- 空查询：收藏项 → 常用应用 → 设置入口；
+- 普通查询：计算器结果（最高分）→ 系统命令 → 收藏/应用 → 文件 → 回退网页搜索。
 
 普通结果使用模糊匹配分数并加使用频率/最近使用加成。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。没有结果且启用回退时，会生成网页搜索条目。
 
@@ -63,9 +64,16 @@ KestrelApp（主线程，egui 事件循环）
 ### 剪贴板
 
 - `clipboard_enabled` 是 `Arc<AtomicBool>`，UI 切换时即时生效。
-- 监控线程仅在此标志为真时访问剪贴板，间隔 300ms；用“最近一次看到的文本”去重。
-- 主线程 lazy 创建另一个 `arboard::Clipboard` 来写入；这样在 X11/Wayland 下进程存活期间保持剪贴板所有者。
+- 监控线程仅在此标志为真时访问剪贴板，间隔 300ms；文本按最近值去重，图片按采样哈希去重并在工作线程 PNG 编码后发送文件名与字节。
+- 文本若可识别为文件列表（`file://` URI 或每行一个已存在的绝对路径）会存为 Files 条目；图片保存到 `data/clip-images/` 并随历史清理删除孤儿文件。
+- 主线程 lazy 创建另一个 `arboard::Clipboard` 来写入；这样在 X11/Wayland 下进程存活期间保持剪贴板所有者。图片通过 `set_image` 写回，文件列表按平台写入剪贴板。
+- 可选 `auto_paste` 在复制动作隐藏窗口后延迟约 240ms 调用平台粘贴快捷键（Windows `SendInput`，macOS AppleScript，Linux ydotool/xdotool）。
 - 历史用 JSON 持久化；写入、去重、保留期和数量上限由 `ClipboardHistory` 保证。文本上限 200 KB。
+
+### 快速预览与动作菜单
+
+- `preview.rs` 只读取有界数据：文本最多 12 KB / 4000 字符，文件夹最多列出 40 项，图片只读头部尺寸；`app.rs` 在 `Ctrl+P` 打开预览时按选中项路径惰性加载并缓存，图片额外生成最大 256px 宽的纹理。
+- `Ctrl+K` 动作菜单的状态保存在 `action_palette`，可选动作由选中结果推导（打开、定位、复制、收藏、预览）；菜单打开时键盘事件由启动器单独消费。
 
 ### 全局快捷键与 IPC
 
@@ -82,8 +90,9 @@ KestrelApp（主线程，egui 事件循环）
 
 ### 任务栏窗口与图标
 
-- 主窗口设置 `with_taskbar(true)`，并通过 `ViewportBuilder::with_icon` 与首帧 `ViewportCommand::Icon` 安装 `icons::app_icon()`。图标是 256×256 的 RGBA 位图：圆角琥珀色方块 + 深色几何 K，带 4×4 超采样边缘；不依赖字体或外部资源。
-- 启动器隐藏时不再调用 `Visible(false)`，而是发送 `Minimized(true)` 并清空查询/结果。窗口保持存活，任务栏/Dock 按钮与图标仍在；`show_window` 发送 `Minimized(false)`、重新居中、`Focus`。Wayland 上 `Minimized(false)` 是 winit 的 no-op，portal 唤起会依靠 activation token 完成恢复/提升。
+- 主窗口通过 `ViewportBuilder::with_icon` 与首帧 `ViewportCommand::Icon` 安装 `icons::app_icon()`。图标是 256×256 的 RGBA 位图：圆角琥珀色方块 + 深色几何 K，带 4×4 超采样边缘；不依赖字体或外部资源。
+- `hide_to_tray`（默认开启）决定主窗口是否带任务栏按钮：Windows 在启动后把主窗口设为 `WS_EX_TOOLWINDOW` 并移除 `WS_EX_APPWINDOW`，隐藏时通过 `minimize_to_tray`（`ShowWindow(SW_HIDE)` + `SW_SHOWMINNOACTIVE`）立即刷新任务栏并保持最小化；X11 使用 winit 的 skip-taskbar 启动属性；Wayland 与 macOS 回退为最小化到任务栏。关闭该选项后窗口恢复为普通任务栏窗口（需重启）。
+- 启动器隐藏时仍发送 `Minimized(true)` 并清空查询/结果（不使用 `Visible(false)`，否则 Windows 上 `request_redraw` 的 `RDW_INTERNALPAINT` 不会派发，winit 事件循环不再运行 `update`，托盘/热键唤醒会失效）。窗口保持最小化存活；`show_window` 发送 `Minimized(false)`、重新居中、`Focus`。Wayland 上 `Minimized(false)` 是 winit 的 no-op，portal 唤起会依靠 activation token 完成恢复/提升。
 - 从任务栏恢复时，窗口获得焦点而不会经过 Kestrel 的 `--show` 路径。`update` 在隐藏状态下观察焦点从失去到恢复（或指针/键盘事件出现在仍可见的窗口上），然后调用同一套 `show_window` 重置逻辑。处于最小化状态时直接返回，不重绘，避免后台占用。
 - Linux 启动 `platform/tray.rs` 常驻托盘服务，窗口最小化后托盘图标仍在；通过 `ksni` 提供 StatusNotifierItem 图标和显示/隐藏/退出菜单。macOS 菜单栏和 Windows 托盘的独立常驻图标尚未实现；当前任务栏图标属于应用窗口本身。
 - `tests/tray_probe.rs` 是需 `--ignored` 运行的手动探针，配合 `tests/fixtures/mock_status_notifier_watcher.py` 验证 `org.kde.StatusNotifierItem` 服务注册到 watcher。

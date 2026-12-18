@@ -28,6 +28,79 @@ pub struct Snippet {
     pub content: String,
 }
 
+/// A saved target used by favorites and keyword aliases. `{query}` in string
+/// fields is replaced with the text typed after the alias keyword.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ShortcutAction {
+    App {
+        name: String,
+    },
+    Path {
+        path: String,
+    },
+    Url {
+        url: String,
+    },
+    Copy {
+        text: String,
+    },
+    Shell {
+        command: String,
+    },
+    Launch {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    Extension {
+        extension_id: String,
+        command_id: String,
+        #[serde(default)]
+        args: String,
+        #[serde(default)]
+        keyword: String,
+    },
+}
+
+impl ShortcutAction {
+    pub fn is_blank(&self) -> bool {
+        match self {
+            ShortcutAction::App { name } => name.trim().is_empty(),
+            ShortcutAction::Path { path } => path.trim().is_empty(),
+            ShortcutAction::Url { url } => url.trim().is_empty(),
+            ShortcutAction::Copy { text } => text.is_empty(),
+            ShortcutAction::Shell { command } => command.trim().is_empty(),
+            ShortcutAction::Launch { program, .. } => program.trim().is_empty(),
+            ShortcutAction::Extension {
+                extension_id,
+                command_id,
+                ..
+            } => extension_id.trim().is_empty() || command_id.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Alias {
+    pub name: String,
+    pub keyword: String,
+    pub action: ShortcutAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Favorite {
+    /// Stable result id used to detect whether an item is already pinned.
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    pub action: ShortcutAction,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -102,9 +175,14 @@ pub struct Config {
     pub max_results: usize,
     pub usage_ranking: bool,
     pub hide_on_blur: bool,
+    /// Hide the window from the taskbar when idle, leaving only the tray icon.
+    pub hide_to_tray: bool,
     pub clipboard_keyword: String,
     pub clipboard_aliases: Vec<String>,
     pub snippet_keyword: String,
+    pub aliases: Vec<Alias>,
+    pub favorites: Vec<Favorite>,
+    pub auto_paste: bool,
 }
 
 impl Default for Config {
@@ -129,9 +207,13 @@ impl Default for Config {
             max_results: 60,
             usage_ranking: true,
             hide_on_blur: false,
+            hide_to_tray: true,
             clipboard_keyword: DEFAULT_CLIPBOARD_KEYWORD.into(),
             clipboard_aliases: default_clipboard_aliases(),
             snippet_keyword: "snip".into(),
+            aliases: Vec::new(),
+            favorites: Vec::new(),
+            auto_paste: false,
         }
     }
 }
@@ -179,6 +261,37 @@ impl Config {
         if self.snippet_keyword.trim().is_empty() {
             self.snippet_keyword = "snip".into();
         }
+        // Aliases need a keyword, a display name and a usable target; keep the
+        // first entry for each keyword (case-insensitive).
+        let mut seen_alias_keywords = std::collections::HashSet::new();
+        self.aliases.retain_mut(|alias| {
+            alias.name = alias.name.trim().to_string();
+            alias.keyword = alias.keyword.trim().to_string();
+            if alias.name.is_empty()
+                || alias.keyword.is_empty()
+                || alias.action.is_blank()
+                || !seen_alias_keywords.insert(alias.keyword.to_lowercase())
+            {
+                return false;
+            }
+            alias.keyword = alias.keyword.to_lowercase();
+            true
+        });
+        self.aliases.truncate(500);
+        let mut seen_favorites = std::collections::HashSet::new();
+        self.favorites.retain_mut(|favorite| {
+            favorite.id = favorite.id.trim().to_string();
+            favorite.title = favorite.title.trim().to_string();
+            favorite.subtitle = favorite.subtitle.trim().to_string();
+            if favorite.title.is_empty() || favorite.action.is_blank() {
+                return false;
+            }
+            if favorite.id.is_empty() {
+                favorite.id = format!("favorite:{}", favorite.title.to_lowercase());
+            }
+            seen_favorites.insert(favorite.id.clone())
+        });
+        self.favorites.truncate(500);
         let known_accent = ["amber", "teal", "blue", "rose", "violet", "lime"];
         if !known_accent.contains(&self.accent.as_str()) {
             self.accent = "amber".into();
@@ -320,6 +433,85 @@ mod tests {
             custom.clipboard_aliases,
             vec!["cb2".to_string(), "cl".to_string()]
         );
+    }
+
+    #[test]
+    fn sanitize_dedupes_aliases_and_favorites() {
+        let mut config = Config {
+            aliases: vec![
+                Alias {
+                    name: " Docs ".into(),
+                    keyword: " DOC ".into(),
+                    action: ShortcutAction::Url {
+                        url: "https://example.com".into(),
+                    },
+                },
+                Alias {
+                    name: "Duplicate".into(),
+                    keyword: "doc".into(),
+                    action: ShortcutAction::Copy { text: "x".into() },
+                },
+                Alias {
+                    name: "Empty".into(),
+                    keyword: "e".into(),
+                    action: ShortcutAction::Path {
+                        path: "   ".into(),
+                    },
+                },
+            ],
+            favorites: vec![
+                Favorite {
+                    id: "app:foo".into(),
+                    title: "Foo".into(),
+                    subtitle: String::new(),
+                    action: ShortcutAction::App { name: "Foo".into() },
+                },
+                Favorite {
+                    id: "app:foo".into(),
+                    title: "Foo again".into(),
+                    subtitle: String::new(),
+                    action: ShortcutAction::App { name: "Foo".into() },
+                },
+            ],
+            ..Default::default()
+        };
+        config.sanitize();
+        assert_eq!(config.aliases.len(), 1);
+        assert_eq!(config.aliases[0].name, "Docs");
+        assert_eq!(config.aliases[0].keyword, "doc");
+        assert_eq!(config.favorites.len(), 1);
+        assert_eq!(config.favorites[0].title, "Foo");
+    }
+
+    #[test]
+    fn shortcut_action_serialization_is_tagged() {
+        let config = Config {
+            aliases: vec![Alias {
+                name: "Example".into(),
+                keyword: "ex".into(),
+                action: ShortcutAction::Path {
+                    path: "~/docs".into(),
+                },
+            }],
+            favorites: vec![Favorite {
+                id: "f1".into(),
+                title: "Example".into(),
+                subtitle: "Sub".into(),
+                action: ShortcutAction::Extension {
+                    extension_id: "ai.ds".into(),
+                    command_id: "open".into(),
+                    args: String::new(),
+                    keyword: "ds".into(),
+                },
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""type":"path""#));
+        assert!(json.contains(r#""type":"extension""#));
+        let decoded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.aliases, config.aliases);
+        assert_eq!(decoded.favorites, config.favorites);
     }
 
     #[test]

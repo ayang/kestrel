@@ -105,6 +105,11 @@ pub fn clipboard_file() -> PathBuf {
     data_dir().join("clipboard.json")
 }
 
+/// PNG thumbnails/full images captured by the clipboard history.
+pub fn clipboard_images_dir() -> PathBuf {
+    data_dir().join("clip-images")
+}
+
 pub fn file_index_cache() -> PathBuf {
     cache_dir().join("file-index.json")
 }
@@ -134,6 +139,7 @@ pub fn ensure_app_dirs() -> std::io::Result<()> {
         extensions_dir(),
         extension_data_dir(""),
         extension_cache_dir(""),
+        clipboard_images_dir(),
     ] {
         std::fs::create_dir_all(dir)?;
     }

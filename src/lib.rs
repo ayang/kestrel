@@ -12,6 +12,7 @@ pub mod icons;
 pub mod ipc;
 pub mod model;
 pub mod platform;
+pub mod preview;
 pub mod search;
 pub mod theme;
 pub mod usage;

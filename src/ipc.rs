@@ -11,6 +11,16 @@ use std::time::Duration;
 
 pub const PORT: u16 = 47_653;
 
+/// Control-channel port. `KESTREL_IPC_PORT` allows isolated test or portable
+/// instances to avoid colliding with the regular single instance.
+pub fn port() -> u16 {
+    std::env::var("KESTREL_IPC_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(PORT)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpcMessage {
     Show,
@@ -39,7 +49,7 @@ impl IpcMessage {
 
 /// Try to hand a message to an already running instance.
 pub fn send(message: IpcMessage) -> bool {
-    let address = format!("127.0.0.1:{PORT}");
+    let address = format!("127.0.0.1:{}", port());
     let Ok(mut stream) = TcpStream::connect_timeout(
         &address.parse().expect("valid loopback address"),
         Duration::from_millis(150),
@@ -60,7 +70,7 @@ pub fn start<F>(callback: F) -> std::io::Result<Listener>
 where
     F: Fn(IpcMessage) + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind(("127.0.0.1", PORT))?;
+    let listener = TcpListener::bind(("127.0.0.1", port()))?;
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     std::thread::Builder::new()

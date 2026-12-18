@@ -4,16 +4,16 @@
 //! application layer; this module turns the current indexes and query into a
 //! ranked, render-ready list without touching the UI.
 
-use crate::config::{Config, Snippet};
+use crate::config::{Alias, Config, Favorite, ShortcutAction, Snippet};
 use crate::extensions::model::percent_encode;
 use crate::extensions::{ExtensionManager, ExtensionQuery, InputMode};
 use crate::fileindex::{display_path, FileIndex};
 use crate::fuzzy;
-use crate::model::{Action, ItemKind, LauncherItem, SettingsTab, SystemCommand};
+use crate::model::{Action, ItemKind, LaunchSpec, LauncherItem, SettingsTab, SystemCommand};
 use crate::platform::apps::AppEntry;
-use crate::platform::clipboard::ClipboardHistory;
+use crate::platform::clipboard::{ClipKind, ClipboardHistory};
 use crate::usage::UsageStore;
-use crate::util::{human_age, truncate_chars};
+use crate::util::{expand_tilde, human_age, truncate_chars};
 
 pub const SETTINGS_KEYWORDS: [&str; 2] = ["settings", "preferences"];
 
@@ -134,6 +134,11 @@ pub fn core_search(
 
     // Built-in commands.
     if let Some(result) = builtin_command(trimmed) {
+        return result;
+    }
+
+    // User-defined keyword aliases.
+    if let Some(result) = alias_search(trimmed, config, apps) {
         return result;
     }
 
@@ -356,6 +361,12 @@ fn web_fallback_items(query: &str, config: &Config) -> Vec<LauncherItem> {
 }
 
 fn empty_query_results(config: &Config, apps: &[AppEntry], usage: &UsageStore) -> CoreSearchResult {
+    let favorites = favorite_items(config, apps);
+    let has_favorites = !favorites.is_empty();
+    let favorite_ids: std::collections::HashSet<String> = favorites
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
     let mut ranked: Vec<&AppEntry> = apps.iter().collect();
     if config.usage_ranking {
         ranked.sort_by(|a, b| {
@@ -368,10 +379,13 @@ fn empty_query_results(config: &Config, apps: &[AppEntry], usage: &UsageStore) -
         ranked.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     }
     ranked.truncate(10);
-    let mut items: Vec<LauncherItem> = ranked
-        .into_iter()
-        .map(|app| app_item(app, config, usage, 1.0))
-        .collect();
+    let mut items: Vec<LauncherItem> = favorites;
+    items.extend(
+        ranked
+            .into_iter()
+            .filter(|app| !favorite_ids.contains(&app.id))
+            .map(|app| app_item(app, config, usage, 1.0)),
+    );
     if items.is_empty() {
         items.push(info_item(
             "empty:apps",
@@ -391,12 +405,184 @@ fn empty_query_results(config: &Config, apps: &[AppEntry], usage: &UsageStore) -
     );
     CoreSearchResult {
         items,
-        section: if config.usage_ranking && usage.entries.is_empty() {
+        section: if has_favorites {
+            "Favorites & Applications".into()
+        } else if config.usage_ranking && usage.entries.is_empty() {
             "Quick Launch".into()
         } else {
             "Applications".into()
         },
     }
+}
+
+fn expand_shortcut_text(text: &str, query: &str) -> String {
+    text.replace("{query}", query)
+}
+
+/// Resolve a saved shortcut target into a concrete launcher action.
+fn resolve_shortcut(
+    shortcut: &ShortcutAction,
+    query: &str,
+    apps: &[AppEntry],
+) -> Option<(Action, Option<std::path::PathBuf>)> {
+    match shortcut {
+        ShortcutAction::App { name } => {
+            let name = name.trim();
+            let lower = name.to_lowercase();
+            let app = apps
+                .iter()
+                .find(|app| app.name_lower == lower || app.id == name)
+                .or_else(|| apps.iter().find(|app| app.name_lower.contains(&lower)))?;
+            Some((app.action(), app.icon_path.clone()))
+        }
+        ShortcutAction::Path { path } => {
+            let expanded = expand_tilde(&expand_shortcut_text(path, query));
+            Some((Action::OpenPath(expanded), None))
+        }
+        ShortcutAction::Url { url } => {
+            let url = url.replace("{query}", &percent_encode(query));
+            if url.trim().is_empty() {
+                None
+            } else {
+                Some((Action::OpenUrl(url), None))
+            }
+        }
+        ShortcutAction::Copy { text } => Some((
+            Action::CopyText(expand_shortcut_text(text, query)),
+            None,
+        )),
+        ShortcutAction::Shell { command } => Some((
+            Action::RunShell(expand_shortcut_text(command, query)),
+            None,
+        )),
+        ShortcutAction::Launch {
+            program,
+            args,
+            cwd,
+        } => {
+            let program = expand_shortcut_text(program, query);
+            if program.trim().is_empty() {
+                return None;
+            }
+            let args = args
+                .iter()
+                .map(|arg| expand_shortcut_text(arg, query))
+                .collect();
+            let cwd = cwd
+                .as_deref()
+                .map(|cwd| expand_tilde(&expand_shortcut_text(cwd, query)));
+            Some((
+                Action::Launch(LaunchSpec {
+                    program,
+                    args,
+                    cwd,
+                }),
+                None,
+            ))
+        }
+        ShortcutAction::Extension {
+            extension_id,
+            command_id,
+            args,
+            keyword,
+        } => {
+            let args = if args.contains("{query}") {
+                expand_shortcut_text(args, query)
+            } else if !query.is_empty() {
+                query.to_string()
+            } else {
+                args.clone()
+            };
+            Some((
+                Action::ExtensionCommand {
+                    extension_id: extension_id.clone(),
+                    command_id: command_id.clone(),
+                    args,
+                    keyword: keyword.clone(),
+                },
+                None,
+            ))
+        }
+    }
+}
+
+fn shortcut_kind(action: &Action) -> ItemKind {
+    match action {
+        Action::CopyText(_) => ItemKind::Snippet,
+        Action::RunShell(_) => ItemKind::Command,
+        Action::ExtensionCommand { .. } => ItemKind::Extension,
+        Action::OpenUrl(_) => ItemKind::WebSearch,
+        _ => ItemKind::Application,
+    }
+}
+
+fn alias_item(alias: &Alias, rest: &str, apps: &[AppEntry]) -> Option<LauncherItem> {
+    let (action, icon) = resolve_shortcut(&alias.action, rest, apps)?;
+    let kind = shortcut_kind(&action);
+    let subtitle = if rest.is_empty() {
+        format!("Alias · {}", alias.keyword)
+    } else {
+        format!("Alias · {} · {}", alias.keyword, truncate_title(rest, 56))
+    };
+    let mut item = LauncherItem::new(
+        format!("alias:{}", alias.keyword),
+        alias.name.clone(),
+        subtitle,
+        kind,
+        action,
+    )
+    .with_badge("ALIAS");
+    item.icon_path = icon;
+    item.score = 100.0;
+    Some(item)
+}
+
+fn alias_search(query: &str, config: &Config, apps: &[AppEntry]) -> Option<CoreSearchResult> {
+    for alias in &config.aliases {
+        let Some(rest) = split_keyword(query, &alias.keyword) else {
+            continue;
+        };
+        if let Some(item) = alias_item(alias, rest, apps) {
+            return Some(CoreSearchResult {
+                items: vec![item],
+                section: format!("Alias · {}", alias.name),
+            });
+        }
+    }
+    None
+}
+
+fn favorite_item(favorite: &Favorite, apps: &[AppEntry], score: f32) -> Option<LauncherItem> {
+    let (action, icon) = resolve_shortcut(&favorite.action, "", apps)?;
+    let kind = shortcut_kind(&action);
+    let subtitle = if favorite.subtitle.is_empty() {
+        "Pinned favorite".to_string()
+    } else {
+        favorite.subtitle.clone()
+    };
+    let mut item = LauncherItem::new(
+        if favorite.id.is_empty() {
+            format!("favorite:{}", favorite.title.to_lowercase())
+        } else {
+            favorite.id.clone()
+        },
+        favorite.title.clone(),
+        subtitle,
+        kind,
+        action,
+    )
+    .with_badge("PIN");
+    item.icon_path = icon;
+    item.score = score;
+    Some(item)
+}
+
+fn favorite_items(config: &Config, apps: &[AppEntry]) -> Vec<LauncherItem> {
+    config
+        .favorites
+        .iter()
+        .filter_map(|favorite| favorite_item(favorite, apps, 1000.0))
+        .collect()
 }
 
 fn app_item(app: &AppEntry, config: &Config, usage: &UsageStore, base_score: f32) -> LauncherItem {
@@ -458,6 +644,18 @@ fn normal_results(
     // System commands (lock, sleep, empty trash, reload, reindex, quit).
     for item in builtin_command_hits(&query_lower) {
         ranked.push((TIER_COMMAND, item));
+    }
+
+    // Pinned favorites appear with normal results when their title matches.
+    for favorite in &config.favorites {
+        let haystack = format!("{} {}", favorite.title, favorite.subtitle).to_lowercase();
+        let Some(score) = fuzzy::score_terms(&query_lower, &haystack) else {
+            continue;
+        };
+        if let Some(mut item) = favorite_item(favorite, apps, score + 1.5) {
+            item.score = score + 1.5;
+            ranked.push((TIER_APPLICATION, item));
+        }
     }
 
     // Applications.
@@ -531,6 +729,8 @@ fn normal_results(
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     });
+    let mut seen_ids = std::collections::HashSet::new();
+    ranked.retain(|(_, item)| item.id.is_empty() || seen_ids.insert(item.id.clone()));
     ranked.truncate(config.max_results);
     let items: Vec<LauncherItem> = ranked.into_iter().map(|(_, item)| item).collect();
 
@@ -643,33 +843,100 @@ fn clipboard_results(
     let mut items = Vec::new();
     let query_lower = query.to_lowercase();
     for (index, clip) in clipboard.items.iter().enumerate() {
+        let searchable = match clip.kind {
+            ClipKind::Text => clip.text.to_lowercase(),
+            ClipKind::Image => format!("image {}", clip.image.as_deref().unwrap_or("")),
+            ClipKind::Files => format!("files {}", clip.text.to_lowercase()),
+        };
         let score = if query_lower.is_empty() {
             Some(0.0)
         } else {
-            fuzzy::score_terms(&query_lower, &clip.text.to_lowercase())
+            fuzzy::score_terms(&query_lower, &searchable)
         };
         let Some(score) = score else {
             continue;
         };
-        let first_line = clip
-            .text
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("");
+        let age = human_age(clip.copied_at);
+        let (title, subtitle, action, icon) = match clip.kind {
+            ClipKind::Image => {
+                let path = clip.image_path().unwrap_or_default();
+                let image_label = image_dimensions_label(&path);
+                let title = match &image_label {
+                    Some(label) => format!("Image {label}"),
+                    None => "Image".to_string(),
+                };
+                let subtitle = match &image_label {
+                    Some(label) => format!("Clipboard · Image · {label} · {age}"),
+                    None => format!("Clipboard · Image · {age}"),
+                };
+                (title, subtitle, Action::CopyImage(path.clone()), Some(path))
+            }
+            ClipKind::Files => {
+                let files = clip.files();
+                let first = files
+                    .first()
+                    .and_then(|path| std::path::Path::new(path).file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("files");
+                let title = if files.len() == 1 {
+                    truncate_chars(first, 76)
+                } else {
+                    truncate_chars(&format!("{} files · {first}", files.len()), 76)
+                };
+                let subtitle = format!(
+                    "Clipboard · {} file{} · {age}",
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" }
+                );
+                let paths: Vec<std::path::PathBuf> =
+                    files.iter().map(std::path::PathBuf::from).collect();
+                (
+                    title,
+                    subtitle,
+                    Action::CopyFiles(paths.clone()),
+                    paths.first().cloned(),
+                )
+            }
+            ClipKind::Text => {
+                let first_line = clip
+                    .text
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("");
+                let mut item = LauncherItem::new(
+                    format!("clip:{index}"),
+                    truncate_chars(first_line.trim(), 76),
+                    format!(
+                        "Clipboard · {age} · {} chars",
+                        clip.text.chars().count()
+                    ),
+                    ItemKind::Clipboard,
+                    Action::CopyText(clip.text.clone()),
+                )
+                .with_badge("CLIP")
+                .with_copy_text(clip.text.clone());
+                item.score = score;
+                items.push(item);
+                continue;
+            }
+        };
         let mut item = LauncherItem::new(
             format!("clip:{index}"),
-            truncate_chars(first_line.trim(), 76),
-            format!(
-                "Clipboard · {} · {} chars",
-                human_age(clip.copied_at),
-                clip.text.chars().count()
-            ),
+            title,
+            subtitle,
             ItemKind::Clipboard,
-            Action::CopyText(clip.text.clone()),
+            action,
         )
-        .with_badge("CLIP")
-        .with_copy_text(clip.text.clone());
+        .with_badge("CLIP");
         item.score = score;
+        if let Some(path) = icon {
+            if path.exists() {
+                if matches!(clip.kind, ClipKind::Image | ClipKind::Files) {
+                    item.path = Some(path.clone());
+                }
+                item.icon_path = Some(path);
+            }
+        }
         items.push(item);
     }
     if !query_lower.is_empty() {
@@ -697,7 +964,7 @@ fn clipboard_results(
                 } else {
                     "No matching clips"
                 },
-                "Copy some text, then search again",
+                "Copy some text, an image or files, then search again",
             ));
         }
     }
@@ -705,6 +972,12 @@ fn clipboard_results(
         items,
         section: "Clipboard History".into(),
     }
+}
+
+fn image_dimensions_label(path: &std::path::Path) -> Option<String> {
+    let reader = image::ImageReader::open(path).ok()?;
+    let dimensions = reader.into_dimensions().ok()?;
+    Some(format!("{}×{}", dimensions.0, dimensions.1))
 }
 
 fn snippet_results(query: &str, snippets: &[Snippet]) -> CoreSearchResult {
@@ -1158,6 +1431,102 @@ mod tests {
         );
         assert_eq!(result.items[0].title, "Signature");
         assert!(matches!(result.items[0].action, Action::CopyText(_)));
+    }
+
+    #[test]
+    fn aliases_expand_and_substitute_query() {
+        let mut config = Config::default();
+        config.aliases.push(Alias {
+            name: "Wiki search".into(),
+            keyword: "wk".into(),
+            action: ShortcutAction::Url {
+                url: "https://example.com/q?q={query}".into(),
+            },
+        });
+        config.aliases.push(Alias {
+            name: "Terminal".into(),
+            keyword: "term".into(),
+            action: ShortcutAction::App {
+                name: "Terminal".into(),
+            },
+        });
+        let apps = vec![app("Terminal")];
+        let result = core_search(
+            "wk rust",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "Wiki search");
+        assert_eq!(
+            result.items[0].action_url_for_test(),
+            "https://example.com/q?q=rust"
+        );
+        let result = core_search(
+            "term",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "Terminal");
+        assert!(matches!(
+            result.items[0].action,
+            Action::OpenPath(_) | Action::Launch(_)
+        ));
+    }
+
+    #[test]
+    fn empty_query_shows_favorites_before_applications() {
+        let mut config = Config::default();
+        config.favorites.push(Favorite {
+            id: "fav:docs".into(),
+            title: "Docs folder".into(),
+            subtitle: "~/docs".into(),
+            action: ShortcutAction::Path {
+                path: "~/docs".into(),
+            },
+        });
+        let apps = vec![app("Calculator")];
+        let result = core_search(
+            "",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "Docs folder");
+        assert_eq!(result.items[0].badge.as_deref(), Some("PIN"));
+        assert!(result.section.contains("Favorites"));
+    }
+
+    #[test]
+    fn rich_clipboard_items_render_with_actions() {
+        let mut config = Config::default();
+        config.clipboard_enabled = true;
+        let mut history = ClipboardHistory::default();
+        history.add_image("clip-test.png".into(), 10, 10, 0);
+        history.add_files(vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()], 11, 10, 0);
+        let result = core_search(
+            "clip",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &history,
+            &[],
+        );
+        assert_eq!(result.items[0].title, "2 files · a.txt");
+        assert!(matches!(result.items[0].action, Action::CopyFiles(_)));
+        assert_eq!(result.items[1].title, "Image");
+        assert!(matches!(result.items[1].action, Action::CopyImage(_)));
     }
 
     // A tiny test-only helper for inspecting web actions.

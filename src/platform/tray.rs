@@ -16,6 +16,16 @@ type ToggleCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 type SettingsCallback = Arc<dyn Fn() + Send + Sync>;
 type QuitCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Taskbar-tab visibility is controlled by the window's skip-taskbar attribute
+/// on X11/Wayland; there is no portable runtime hook to toggle it later.
+pub fn set_taskbar_tab_visible(_visible: bool) -> bool {
+    true
+}
+
+/// On X11/Wayland the regular minimize viewport command already hides the
+/// window from the screen; skip-taskbar at creation keeps it out of the panel.
+pub fn minimize_to_tray() {}
+
 struct KestrelTray {
     toggle: ToggleCallback,
     settings: SettingsCallback,

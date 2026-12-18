@@ -99,6 +99,20 @@ fn main() {
         }
     }
 
+    let wayland_session = {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            kestrel::platform::hotkey::wayland_session_active()
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            false
+        }
+    };
+    let tray_platform = cfg!(any(windows, all(unix, not(target_os = "macos"))));
+    let config = kestrel::config::Config::load();
+    let hide_taskbar =
+        kestrel::app::hide_to_tray_enabled(config.hide_to_tray, tray_platform, wayland_session);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kestrel")
@@ -108,7 +122,7 @@ fn main() {
             .with_resizable(true)
             .with_decorations(false)
             .with_transparent(true)
-            .with_taskbar(true)
+            .with_taskbar(!hide_taskbar)
             .with_icon(Arc::new(kestrel::icons::app_icon()))
             .with_always_on_top()
             .with_active(true),
