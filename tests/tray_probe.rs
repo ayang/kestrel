@@ -32,9 +32,11 @@ fn tray_registers_with_status_notifier_watcher() {
         })
     };
 
-    kestrel::platform::tray::spawn(toggle.clone(), quit.clone())
+    let settings: Arc<dyn Fn(Option<String>) + Send + Sync> = Arc::new(|_token| {});
+    kestrel::platform::tray::spawn(toggle.clone(), settings.clone(), quit.clone())
         .expect("the StatusNotifierWatcher must accept the tray item");
-    kestrel::platform::tray::spawn(toggle, quit).expect("tray spawning must be idempotent");
+    kestrel::platform::tray::spawn(toggle, settings, quit)
+        .expect("tray spawning must be idempotent");
     // Give ksni's background service a moment to finish registration before
     // this short-lived test process exits.
     std::thread::sleep(Duration::from_millis(500));

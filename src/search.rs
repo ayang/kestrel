@@ -56,6 +56,16 @@ fn truncate_title(text: &str, max_chars: usize) -> String {
     )
 }
 
+/// File-side results computed separately when the UI wants to keep file
+/// search off its event-loop thread.
+#[derive(Clone, Debug)]
+pub enum FileSearchOutcome {
+    /// Ordinary file matches appended below applications/commands.
+    Append(Vec<LauncherItem>),
+    /// Explicit `open`/`find` query: the full result list is file-only.
+    Exclusive(CoreSearchResult),
+}
+
 /// Compose built-in results for a query. Extension keywords should be checked
 /// by the caller first.
 pub fn core_search(
@@ -63,6 +73,132 @@ pub fn core_search(
     config: &Config,
     apps: &[AppEntry],
     files: &FileIndex,
+    usage: &UsageStore,
+    clipboard: &ClipboardHistory,
+    snippets: &[Snippet],
+) -> CoreSearchResult {
+    compose_core_search(
+        query,
+        config,
+        apps,
+        Some(files),
+        None,
+        None,
+        usage,
+        clipboard,
+        snippets,
+    )
+}
+
+/// Like [`core_search`], but file matches are supplied by a background worker.
+pub fn core_search_with_files(
+    query: &str,
+    config: &Config,
+    apps: &[AppEntry],
+    file_items: &[LauncherItem],
+    file_index_ready: bool,
+    usage: &UsageStore,
+    clipboard: &ClipboardHistory,
+    snippets: &[Snippet],
+) -> CoreSearchResult {
+    compose_core_search(
+        query,
+        config,
+        apps,
+        None,
+        Some((file_items, file_index_ready)),
+        None,
+        usage,
+        clipboard,
+        snippets,
+    )
+}
+
+/// Like [`core_search_with_files`], with an extension match treated as the
+/// highest-priority group while ordinary application and file matches remain
+/// available below it.
+pub fn core_search_with_files_and_extension(
+    query: &str,
+    config: &Config,
+    apps: &[AppEntry],
+    file_items: &[LauncherItem],
+    file_index_ready: bool,
+    extension_priority: Option<CoreSearchResult>,
+    usage: &UsageStore,
+    clipboard: &ClipboardHistory,
+    snippets: &[Snippet],
+) -> CoreSearchResult {
+    compose_core_search(
+        query,
+        config,
+        apps,
+        None,
+        Some((file_items, file_index_ready)),
+        extension_priority,
+        usage,
+        clipboard,
+        snippets,
+    )
+}
+
+/// Immediate placeholder while an explicit file query is being searched on the
+/// background worker.
+pub fn pending_file_search(query: &str) -> Option<CoreSearchResult> {
+    let trimmed = query.trim();
+    for (keyword, _reveal) in [("open", false), ("find", true)] {
+        if split_keyword(trimmed, keyword).is_some() {
+            return Some(CoreSearchResult {
+                items: vec![info_item(
+                    "files:pending",
+                    "Searching files…",
+                    "Results appear as soon as the background search finishes",
+                )],
+                section: format!("Files · {keyword}"),
+            });
+        }
+    }
+    None
+}
+
+/// Compute the file portion of a search for a query. This is what the worker
+/// thread calls; it never touches UI state.
+pub fn search_files_for_query(
+    query: &str,
+    config: &Config,
+    files: &FileIndex,
+    usage: &UsageStore,
+) -> FileSearchOutcome {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.starts_with('>') {
+        return FileSearchOutcome::Append(Vec::new());
+    }
+    for (keyword, reveal) in [("open", false), ("find", true)] {
+        if let Some(rest) = split_keyword(trimmed, keyword) {
+            return FileSearchOutcome::Exclusive(file_results(
+                rest,
+                reveal,
+                config,
+                files,
+                &format!("Files · {keyword}"),
+            ));
+        }
+    }
+    if !files.ready {
+        return FileSearchOutcome::Append(Vec::new());
+    }
+    let query_lower = trimmed.to_lowercase();
+    FileSearchOutcome::Append(normal_file_items(
+        &query_lower, config, files, usage, 14,
+    ))
+}
+
+fn compose_core_search(
+    query: &str,
+    config: &Config,
+    apps: &[AppEntry],
+    files: Option<&FileIndex>,
+    precomputed_files: Option<(&[LauncherItem], bool)>,
+    extension_priority: Option<CoreSearchResult>,
     usage: &UsageStore,
     clipboard: &ClipboardHistory,
     snippets: &[Snippet],
@@ -103,43 +239,157 @@ pub fn core_search(
     // File search keywords.
     for (keyword, reveal) in [("open", false), ("find", true)] {
         if let Some(rest) = split_keyword(trimmed, keyword) {
-            return file_results(rest, reveal, config, files, &format!("Files · {keyword}"));
+            return match files {
+                Some(files) => {
+                    file_results(rest, reveal, config, files, &format!("Files · {keyword}"))
+                }
+                None => pending_file_search(trimmed).unwrap_or_else(|| CoreSearchResult {
+                    items: Vec::new(),
+                    section: format!("Files · {keyword}"),
+                }),
+            };
         }
     }
 
+    let query_lower = trimmed.to_lowercase();
+    let (normal_files, file_index_ready) = match precomputed_files {
+        Some((items, ready)) => (items.to_vec(), ready),
+        None => match files {
+            Some(files) if files.ready => (
+                normal_file_items(&query_lower, config, files, usage, 14),
+                true,
+            ),
+            _ => (Vec::new(), false),
+        },
+    };
+
+    // Keyword features and extension commands are priorities, not exclusive
+    // modes: the top group stays first while ordinary application and file
+    // matches remain available below it.
+    let keyword_priority = keyword_feature_results(trimmed, config, apps, clipboard, snippets);
+    let priority = match (extension_priority, keyword_priority) {
+        (Some(mut extension), Some(keyword)) => {
+            let mut seen_ids: std::collections::HashSet<String> = extension
+                .items
+                .iter()
+                .filter(|item| !item.id.is_empty())
+                .map(|item| item.id.clone())
+                .collect();
+            let mut seen_actions: std::collections::HashSet<String> = extension
+                .items
+                .iter()
+                .filter_map(|item| action_identity(&item.action))
+                .collect();
+            for item in keyword.items {
+                if !item.id.is_empty() && !seen_ids.insert(item.id.clone()) {
+                    continue;
+                }
+                if let Some(identity) = action_identity(&item.action) {
+                    if !seen_actions.insert(identity) {
+                        continue;
+                    }
+                }
+                extension.items.push(item);
+            }
+            Some(extension)
+        }
+        (Some(extension), None) => Some(extension),
+        (None, keyword) => keyword,
+    };
+
+    if let Some(priority) = priority {
+        let normal = normal_results(
+            trimmed,
+            config,
+            apps,
+            &normal_files,
+            file_index_ready,
+            usage,
+            false,
+        );
+        let mut items = priority.items;
+        let mut seen_ids: std::collections::HashSet<String> = items
+            .iter()
+            .filter(|item| !item.id.is_empty())
+            .map(|item| item.id.clone())
+            .collect();
+        let mut seen_actions: std::collections::HashSet<String> = items
+            .iter()
+            .filter_map(|item| action_identity(&item.action))
+            .collect();
+        for item in normal.items {
+            if !item.id.is_empty() && !seen_ids.insert(item.id.clone()) {
+                continue;
+            }
+            if let Some(identity) = action_identity(&item.action) {
+                if !seen_actions.insert(identity) {
+                    continue;
+                }
+            }
+            items.push(item);
+            if items.len() >= config.max_results {
+                break;
+            }
+        }
+        return CoreSearchResult {
+            items,
+            section: priority.section,
+        };
+    }
+
+    normal_results(
+        trimmed,
+        config,
+        apps,
+        &normal_files,
+        file_index_ready,
+        usage,
+        true,
+    )
+}
+
+/// Precedence-ordered built-in keyword features. Only the first matching
+/// feature contributes its priority rows; normal matches are appended later.
+fn keyword_feature_results(
+    query: &str,
+    config: &Config,
+    apps: &[AppEntry],
+    clipboard: &ClipboardHistory,
+    snippets: &[Snippet],
+) -> Option<CoreSearchResult> {
     // Clipboard history.
     let clipboard_keywords = config.clipboard_keywords();
     if let Some(rest) = clipboard_keywords
         .iter()
-        .find_map(|keyword| split_keyword(trimmed, keyword))
+        .find_map(|keyword| split_keyword(query, keyword))
     {
-        return clipboard_results(rest, config, clipboard);
+        return Some(clipboard_results(rest, config, clipboard));
     }
 
     // Snippets.
-    if let Some(rest) = split_keyword(trimmed, &config.snippet_keyword) {
-        return snippet_results(rest, snippets);
+    if let Some(rest) = split_keyword(query, &config.snippet_keyword) {
+        return Some(snippet_results(rest, snippets));
     }
 
     // Settings.
     if SETTINGS_KEYWORDS
         .iter()
-        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+        .any(|keyword| query.eq_ignore_ascii_case(keyword))
     {
-        return CoreSearchResult {
+        return Some(CoreSearchResult {
             items: settings_items(),
             section: "Settings".into(),
-        };
+        });
     }
 
     // Built-in commands.
-    if let Some(result) = builtin_command(trimmed) {
-        return result;
+    if let Some(result) = builtin_command(query) {
+        return Some(result);
     }
 
     // User-defined keyword aliases.
-    if let Some(result) = alias_search(trimmed, config, apps) {
-        return result;
+    if let Some(result) = alias_search(query, config, apps) {
+        return Some(result);
     }
 
     // Web searches.
@@ -147,28 +397,55 @@ pub fn core_search(
         if !search.enabled {
             continue;
         }
-        if let Some(rest) = split_keyword(trimmed, &search.keyword) {
-            if rest.is_empty() {
-                return CoreSearchResult {
-                    items: vec![LauncherItem::new(
-                        format!("web:{}:autocomplete", search.keyword),
-                        format!("Search {}", search.name),
-                        format!("Type a query after “{} ”", search.keyword),
-                        ItemKind::WebSearch,
-                        Action::Autocomplete(format!("{} ", search.keyword)),
-                    )
-                    .with_badge(search.name.clone())],
-                    section: "Web Search".into(),
-                };
-            }
-            return CoreSearchResult {
-                items: vec![web_item(search, rest)],
-                section: "Web Search".into(),
+        if let Some(rest) = split_keyword(query, &search.keyword) {
+            let items = if rest.is_empty() {
+                vec![LauncherItem::new(
+                    format!("web:{}:autocomplete", search.keyword),
+                    format!("Search {}", search.name),
+                    format!("Type a query after “{} ”", search.keyword),
+                    ItemKind::WebSearch,
+                    Action::Autocomplete(format!("{} ", search.keyword)),
+                )
+                .with_badge(search.name.clone())]
+            } else {
+                vec![web_item(search, rest)]
             };
+            return Some(CoreSearchResult {
+                items,
+                section: "Web Search".into(),
+            });
         }
     }
 
-    normal_results(trimmed, config, apps, files, usage)
+    None
+}
+
+/// Stable target identity used to avoid listing the same target twice when a
+/// keyword feature and a normal result point at the same application or file.
+fn action_identity(action: &Action) -> Option<String> {
+    match action {
+        Action::Launch(spec) => Some(format!(
+            "launch:{}:{}:{}",
+            spec.program,
+            spec.args.join("\u{1f}"),
+            spec.cwd
+                .as_ref()
+                .map(|cwd| cwd.display().to_string())
+                .unwrap_or_default()
+        )),
+        Action::OpenPath(path) => Some(format!("open-path:{}", path.display())),
+        Action::Reveal(path) => Some(format!("reveal:{}", path.display())),
+        Action::OpenUrl(url) => Some(format!("open-url:{url}")),
+        Action::CopyText(text) => Some(format!("copy-text:{text}")),
+        Action::RunShell(command) => Some(format!("shell:{command}")),
+        Action::ExtensionCommand {
+            extension_id,
+            command_id,
+            args,
+            ..
+        } => Some(format!("extension:{extension_id}:{command_id}:{args}")),
+        _ => None,
+    }
 }
 
 fn info_item(id: &str, title: impl Into<String>, subtitle: impl Into<String>) -> LauncherItem {
@@ -363,10 +640,8 @@ fn web_fallback_items(query: &str, config: &Config) -> Vec<LauncherItem> {
 fn empty_query_results(config: &Config, apps: &[AppEntry], usage: &UsageStore) -> CoreSearchResult {
     let favorites = favorite_items(config, apps);
     let has_favorites = !favorites.is_empty();
-    let favorite_ids: std::collections::HashSet<String> = favorites
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
+    let favorite_ids: std::collections::HashSet<String> =
+        favorites.iter().map(|item| item.id.clone()).collect();
     let mut ranked: Vec<&AppEntry> = apps.iter().collect();
     if config.usage_ranking {
         ranked.sort_by(|a, b| {
@@ -447,19 +722,13 @@ fn resolve_shortcut(
                 Some((Action::OpenUrl(url), None))
             }
         }
-        ShortcutAction::Copy { text } => Some((
-            Action::CopyText(expand_shortcut_text(text, query)),
-            None,
-        )),
-        ShortcutAction::Shell { command } => Some((
-            Action::RunShell(expand_shortcut_text(command, query)),
-            None,
-        )),
-        ShortcutAction::Launch {
-            program,
-            args,
-            cwd,
-        } => {
+        ShortcutAction::Copy { text } => {
+            Some((Action::CopyText(expand_shortcut_text(text, query)), None))
+        }
+        ShortcutAction::Shell { command } => {
+            Some((Action::RunShell(expand_shortcut_text(command, query)), None))
+        }
+        ShortcutAction::Launch { program, args, cwd } => {
             let program = expand_shortcut_text(program, query);
             if program.trim().is_empty() {
                 return None;
@@ -471,14 +740,7 @@ fn resolve_shortcut(
             let cwd = cwd
                 .as_deref()
                 .map(|cwd| expand_tilde(&expand_shortcut_text(cwd, query)));
-            Some((
-                Action::Launch(LaunchSpec {
-                    program,
-                    args,
-                    cwd,
-                }),
-                None,
-            ))
+            Some((Action::Launch(LaunchSpec { program, args, cwd }), None))
         }
         ShortcutAction::Extension {
             extension_id,
@@ -610,15 +872,18 @@ fn app_item(app: &AppEntry, config: &Config, usage: &UsageStore, base_score: f32
 
 const TIER_CALCULATION: u8 = 0;
 const TIER_COMMAND: u8 = 1;
-const TIER_APPLICATION: u8 = 2;
-const TIER_FILE: u8 = 3;
+const TIER_FAVORITE: u8 = 2;
+const TIER_APPLICATION: u8 = 3;
+const TIER_FILE: u8 = 4;
 
 fn normal_results(
     query: &str,
     config: &Config,
     apps: &[AppEntry],
-    files: &FileIndex,
+    file_items: &[LauncherItem],
+    file_index_ready: bool,
     usage: &UsageStore,
+    include_fallbacks: bool,
 ) -> CoreSearchResult {
     let query_lower = query.to_lowercase();
     // Results are grouped by kind priority first (calculator, system commands,
@@ -646,24 +911,24 @@ fn normal_results(
         ranked.push((TIER_COMMAND, item));
     }
 
+    let mut fuzzy_scratch = fuzzy::Scratch::default();
     // Pinned favorites appear with normal results when their title matches.
     for favorite in &config.favorites {
         let haystack = format!("{} {}", favorite.title, favorite.subtitle).to_lowercase();
-        let Some(score) = fuzzy::score_terms(&query_lower, &haystack) else {
+        let Some(score) = fuzzy_scratch.score_terms(&query_lower, &haystack) else {
             continue;
         };
         if let Some(mut item) = favorite_item(favorite, apps, score + 1.5) {
             item.score = score + 1.5;
-            ranked.push((TIER_APPLICATION, item));
+            ranked.push((TIER_FAVORITE, item));
         }
     }
 
     // Applications.
-    let file_index_ready = files.ready;
     let mut app_hits: Vec<(f32, &AppEntry)> = Vec::new();
     for app in apps {
-        let name_score = fuzzy::score_terms(&query_lower, &app.name_lower);
-        let all_score = fuzzy::score_terms(&query_lower, &app.search_lower);
+        let name_score = fuzzy_scratch.score_terms(&query_lower, &app.name_lower);
+        let all_score = fuzzy_scratch.score_terms(&query_lower, &app.search_lower);
         let score = match (name_score, all_score) {
             (Some(name), Some(all)) => name.max(all * 0.85),
             (Some(name), None) => name,
@@ -689,10 +954,53 @@ fn normal_results(
         ranked.push((TIER_APPLICATION, item));
     }
 
-    // Files.
-    let file_limit = if file_index_ready { 14 } else { 0 };
-    if file_limit > 0 {
-        for (score, entry) in files.search(&query_lower, file_limit) {
+    // Files, already searched/scored by the index (possibly on a worker).
+    for item in file_items {
+        ranked.push((TIER_FILE, item.clone()));
+    }
+
+    ranked.sort_by(|(tier_a, a), (tier_b, b)| {
+        tier_a.cmp(tier_b).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let mut seen_ids = std::collections::HashSet::new();
+    ranked.retain(|(_, item)| item.id.is_empty() || seen_ids.insert(item.id.clone()));
+    ranked.truncate(config.max_results);
+    let items: Vec<LauncherItem> = ranked.into_iter().map(|(_, item)| item).collect();
+
+    if items.is_empty() && include_fallbacks {
+        let fallbacks = web_fallback_items(query, config);
+        if !fallbacks.is_empty() {
+            return CoreSearchResult {
+                items: fallbacks,
+                section: "Web Searches".into(),
+            };
+        }
+    }
+    CoreSearchResult {
+        items,
+        section: if file_index_ready {
+            "Applications & Files".into()
+        } else {
+            "Applications".into()
+        },
+    }
+}
+
+fn normal_file_items(
+    query_lower: &str,
+    config: &Config,
+    files: &FileIndex,
+    usage: &UsageStore,
+    limit: usize,
+) -> Vec<LauncherItem> {
+    files
+        .search(query_lower, limit)
+        .into_iter()
+        .map(|(score, entry)| {
             let id = format!("file:{}", entry.path.display());
             let title = entry
                 .path
@@ -718,39 +1026,9 @@ fn normal_results(
             if config.usage_ranking {
                 item.score += usage.boost(&item.id);
             }
-            ranked.push((TIER_FILE, item));
-        }
-    }
-
-    ranked.sort_by(|(tier_a, a), (tier_b, b)| {
-        tier_a.cmp(tier_b).then_with(|| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            item
         })
-    });
-    let mut seen_ids = std::collections::HashSet::new();
-    ranked.retain(|(_, item)| item.id.is_empty() || seen_ids.insert(item.id.clone()));
-    ranked.truncate(config.max_results);
-    let items: Vec<LauncherItem> = ranked.into_iter().map(|(_, item)| item).collect();
-
-    if items.is_empty() {
-        let fallbacks = web_fallback_items(query, config);
-        if !fallbacks.is_empty() {
-            return CoreSearchResult {
-                items: fallbacks,
-                section: "Web Searches".into(),
-            };
-        }
-    }
-    CoreSearchResult {
-        items,
-        section: if file_index_ready {
-            "Applications & Files".into()
-        } else {
-            "Applications".into()
-        },
-    }
+        .collect()
 }
 
 fn file_results(
@@ -906,10 +1184,7 @@ fn clipboard_results(
                 let mut item = LauncherItem::new(
                     format!("clip:{index}"),
                     truncate_chars(first_line.trim(), 76),
-                    format!(
-                        "Clipboard · {age} · {} chars",
-                        clip.text.chars().count()
-                    ),
+                    format!("Clipboard · {age} · {} chars", clip.text.chars().count()),
                     ItemKind::Clipboard,
                     Action::CopyText(clip.text.clone()),
                 )
@@ -1482,6 +1757,97 @@ mod tests {
     }
 
     #[test]
+    fn aliases_stay_first_but_keep_application_and_file_matches() {
+        let mut config = Config::default();
+        config.aliases.push(Alias {
+            name: "Work notes".into(),
+            keyword: "notes".into(),
+            action: ShortcutAction::Url {
+                url: "https://example.com/notes".into(),
+            },
+        });
+        let apps = vec![app("Notes")];
+        let files = FileIndex {
+            entries: vec![FileEntry {
+                path: PathBuf::from("/home/user/notes.txt"),
+                name_lower: "notes.txt".into(),
+                rel_lower: "notes.txt".into(),
+                is_dir: false,
+                size: 10,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        };
+        let result = core_search(
+            "notes",
+            &config,
+            &apps,
+            &files,
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].badge.as_deref(), Some("ALIAS"));
+        assert!(result
+            .items
+            .iter()
+            .any(|item| item.kind == ItemKind::Application));
+        assert!(result.items.iter().any(|item| item.kind == ItemKind::File));
+    }
+
+    #[test]
+    fn alias_target_equal_to_an_application_is_not_listed_twice() {
+        let mut config = Config::default();
+        config.aliases.push(Alias {
+            name: "Terminal".into(),
+            keyword: "term".into(),
+            action: ShortcutAction::App {
+                name: "Terminal".into(),
+            },
+        });
+        let apps = vec![app("Terminal")];
+        let result = core_search(
+            "term",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].badge.as_deref(), Some("ALIAS"));
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .filter(|item| item.title == "Terminal")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn web_keyword_keeps_matching_applications_below_it() {
+        let config = Config::default();
+        let apps = vec![app("Google Chrome")];
+        let result = core_search(
+            "g",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].kind, ItemKind::WebSearch);
+        assert!(result
+            .items
+            .iter()
+            .any(|item| item.kind == ItemKind::Application));
+    }
+
+    #[test]
     fn empty_query_shows_favorites_before_applications() {
         let mut config = Config::default();
         config.favorites.push(Favorite {
@@ -1505,6 +1871,110 @@ mod tests {
         assert_eq!(result.items[0].title, "Docs folder");
         assert_eq!(result.items[0].badge.as_deref(), Some("PIN"));
         assert!(result.section.contains("Favorites"));
+    }
+
+    #[test]
+    fn matching_favorites_rank_above_ordinary_applications() {
+        let mut config = Config::default();
+        config.favorites.push(Favorite {
+            id: "fav:notes".into(),
+            title: "Notes".into(),
+            subtitle: "Pinned".into(),
+            action: ShortcutAction::Url {
+                url: "https://example.com/notes".into(),
+            },
+        });
+        let apps = vec![app("Notes")];
+        let result = core_search(
+            "notes",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].badge.as_deref(), Some("PIN"));
+        assert_eq!(result.items[1].kind, ItemKind::Application);
+    }
+
+    #[test]
+    fn async_file_outcome_matches_sync_file_results() {
+        let config = Config::default();
+        let files = FileIndex {
+            entries: vec![FileEntry {
+                path: PathBuf::from("/home/user/budget.txt"),
+                name_lower: "budget.txt".into(),
+                rel_lower: "budget.txt".into(),
+                is_dir: false,
+                size: 10,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        };
+        match search_files_for_query("budget", &config, &files, &UsageStore::default()) {
+            FileSearchOutcome::Append(items) => {
+                assert_eq!(items.len(), 1);
+                let result = core_search_with_files(
+                    "budget",
+                    &config,
+                    &[],
+                    &items,
+                    true,
+                    &UsageStore::default(),
+                    &ClipboardHistory::default(),
+                    &[],
+                );
+                assert!(result
+                    .items
+                    .iter()
+                    .any(|item| item.title == "budget.txt"));
+            }
+            _ => panic!("ordinary query must append file items"),
+        }
+        match search_files_for_query("find budget", &config, &files, &UsageStore::default()) {
+            FileSearchOutcome::Exclusive(result) => {
+                assert_eq!(result.items[0].title, "budget.txt");
+            }
+            _ => panic!("explicit file query must produce an exclusive list"),
+        }
+        assert!(pending_file_search("open budget").is_some());
+        assert!(pending_file_search("budget").is_none());
+    }
+
+    #[test]
+    fn extension_priority_keeps_other_matches_below_it() {
+        let config = Config::default();
+        let apps = vec![app("DS Viewer")];
+        let extension = CoreSearchResult {
+            items: vec![LauncherItem::new(
+                "extension:ds:open",
+                "DeepSeek",
+                "Extension · DeepSeek",
+                ItemKind::Extension,
+                Action::None,
+            )],
+            section: "Extension · DeepSeek".into(),
+        };
+        let result = core_search_with_files_and_extension(
+            "ds",
+            &config,
+            &apps,
+            &[],
+            false,
+            Some(extension),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "DeepSeek");
+        assert_eq!(result.items[0].kind, ItemKind::Extension);
+        assert!(result
+            .items
+            .iter()
+            .skip(1)
+            .any(|item| item.kind == ItemKind::Application));
     }
 
     #[test]

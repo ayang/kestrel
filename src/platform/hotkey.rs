@@ -211,6 +211,62 @@ pub fn portal_trigger(spec: &str) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// Linux/egui drops the Super/Win modifier from its `Modifiers` struct. While
+/// recording a shortcut, query the X11/XWayland keymap so Win+Key chords can be
+/// represented as `Super+Key`.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn super_key_pressed() -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    let Ok((connection, _screen)) = x11rb::connect(None) else {
+        return false;
+    };
+    let setup = connection.setup();
+    let min_keycode = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min_keycode) + 1;
+    let Ok(cookie) = connection.get_keyboard_mapping(min_keycode, count) else {
+        return false;
+    };
+    let Ok(mapping) = cookie.reply() else {
+        return false;
+    };
+    let per_keycode = mapping.keysyms_per_keycode as usize;
+    if per_keycode == 0 {
+        return false;
+    }
+    let mut super_keycodes = Vec::new();
+    for (index, keysyms) in mapping.keysyms.chunks(per_keycode).enumerate() {
+        if keysyms
+            .iter()
+            .any(|keysym| matches!(*keysym, 0xffeb | 0xffec | 0xffe7 | 0xffe8))
+        {
+            super_keycodes.push(min_keycode.saturating_add(index as u8));
+        }
+    }
+    if super_keycodes.is_empty() {
+        return false;
+    }
+    let Ok(cookie) = connection.query_keymap() else {
+        return false;
+    };
+    let Ok(keymap) = cookie.reply() else {
+        return false;
+    };
+    super_keycodes.iter().any(|keycode| {
+        let byte = (*keycode / 8) as usize;
+        let bit = *keycode % 8;
+        keymap
+            .keys
+            .get(byte)
+            .is_some_and(|value| value & (1 << bit) != 0)
+    })
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+pub fn super_key_pressed() -> bool {
+    false
+}
+
 /// Owns the OS global hotkey registration. Registration failures are returned
 /// to the caller and never crash the application.
 pub struct HotkeyService {
@@ -388,7 +444,17 @@ impl HotkeyService {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-const PORTAL_SHORTCUT_ID: &str = "kestrel-show";
+/// The portal stores a user's chosen shortcut per app id and shortcut id. A
+/// new key combination gets a distinct id so desktops that remember the old
+/// binding for an id still ask for (and apply) the new one.
+fn portal_shortcut_id(spec: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in spec.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("kestrel-show-{hash:016x}")
+}
 
 #[cfg(all(unix, not(target_os = "macos")))]
 /// Whether the current session should route global shortcuts through the
@@ -400,7 +466,12 @@ pub fn wayland_session_active() -> bool {
     let session_is_wayland = std::env::var("XDG_SESSION_TYPE")
         .map(|value| value.eq_ignore_ascii_case("wayland"))
         .unwrap_or(false);
-    has_wayland_display || session_is_wayland
+    // Set by main() before the window backend switches to XWayland, so portal
+    // hotkeys and activation-token handling still follow the desktop session.
+    let remembered_wayland = std::env::var_os("KESTREL_WAYLAND_SESSION")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    has_wayland_display || session_is_wayland || remembered_wayland
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -454,6 +525,7 @@ fn spawn_portal_worker(
 async fn bind_portal_shortcut<'a>(
     shortcuts: &GlobalShortcuts<'a>,
     spec: &str,
+    shortcut_id: &str,
 ) -> Result<(ashpd::desktop::Session<'a, GlobalShortcuts<'a>>, String), String> {
     let trigger = portal_trigger(spec).ok_or_else(|| {
         format!("The shortcut `{spec}` cannot be expressed for the Wayland GlobalShortcuts portal.")
@@ -462,7 +534,7 @@ async fn bind_portal_shortcut<'a>(
         .create_session()
         .await
         .map_err(|error| format!("Could not create a Wayland shortcut session: {error}"))?;
-    let shortcut = NewShortcut::new(PORTAL_SHORTCUT_ID, "Show or hide Kestrel")
+    let shortcut = NewShortcut::new(shortcut_id, "Show or hide Kestrel")
         .preferred_trigger(Some(trigger.as_str()));
     let request = match shortcuts.bind_shortcuts(&session, &[shortcut], None).await {
         Ok(request) => request,
@@ -483,7 +555,7 @@ async fn bind_portal_shortcut<'a>(
     if !bound
         .shortcuts()
         .iter()
-        .any(|shortcut| shortcut.id() == PORTAL_SHORTCUT_ID)
+        .any(|shortcut| shortcut.id() == shortcut_id)
     {
         let _ = session.close().await;
         return Err(
@@ -495,7 +567,7 @@ async fn bind_portal_shortcut<'a>(
     let trigger = bound
         .shortcuts()
         .iter()
-        .find(|shortcut| shortcut.id() == PORTAL_SHORTCUT_ID)
+        .find(|shortcut| shortcut.id() == shortcut_id)
         .map(|shortcut| shortcut.trigger_description().to_string())
         .filter(|description| !description.trim().is_empty())
         .unwrap_or_else(|| display_hotkey(spec));
@@ -615,8 +687,9 @@ async fn portal_task(
             return;
         }
     };
+    let mut current_id = portal_shortcut_id(&current_spec);
     let mut active_session = None;
-    match bind_portal_shortcut(&shortcuts, &current_spec).await {
+    match bind_portal_shortcut(&shortcuts, &current_spec, &current_id).await {
         Ok((session, trigger)) => {
             active_session = Some(session);
             publish_portal_status(
@@ -644,7 +717,7 @@ async fn portal_task(
         tokio::select! {
             event = activated.next() => {
                 match event {
-                    Some(event) if event.shortcut_id() == PORTAL_SHORTCUT_ID => {
+                    Some(event) if event.shortcut_id() == current_id.as_str() => {
                         let activation_token = event
                             .options()
                             .get("activation_token")
@@ -672,11 +745,15 @@ async fn portal_task(
             command = commands.recv() => {
                 let Some(spec) = command else { break; };
                 current_spec = spec;
-                match bind_portal_shortcut(&shortcuts, &current_spec).await {
+                current_id = portal_shortcut_id(&current_spec);
+                // Close the previous session first: a desktop portal may keep
+                // returning the old trigger while another session is active.
+                if let Some(previous) = active_session.take() {
+                    let _ = previous.close().await;
+                }
+                match bind_portal_shortcut(&shortcuts, &current_spec, &current_id).await {
                     Ok((session, trigger)) => {
-                        if let Some(previous) = active_session.replace(session) {
-                            let _ = previous.close().await;
-                        }
+                        active_session = Some(session);
                         publish_portal_status(
                             &status,
                             HotkeyStatus::Bound {
@@ -724,6 +801,13 @@ mod tests {
     }
 
     #[test]
+    fn win_super_is_a_valid_accelerator() {
+        assert!(parse_hotkey("Win+Space").is_ok());
+        assert!(parse_hotkey("Super+K").is_ok());
+        assert_eq!(portal_trigger("Win+Space").as_deref(), Some("LOGO+space"));
+    }
+
+    #[test]
     fn rejects_bad_accelerators() {
         assert!(parse_hotkey("").is_err());
         assert!(parse_hotkey("Ctrl+NotAKey").is_err());
@@ -734,6 +818,20 @@ mod tests {
     fn display_is_readable() {
         assert_eq!(display_hotkey("control+space"), "Ctrl+Space");
         assert!(display_hotkey("alt+space").contains("Space"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn portal_shortcut_ids_are_stable_and_differ_per_combination() {
+        assert_eq!(
+            portal_shortcut_id("Alt+Space"),
+            portal_shortcut_id("Alt+Space")
+        );
+        assert_ne!(
+            portal_shortcut_id("Alt+Space"),
+            portal_shortcut_id("Ctrl+Shift+K")
+        );
+        assert!(portal_shortcut_id("Alt+Space").starts_with("kestrel-show-"));
     }
 
     #[test]

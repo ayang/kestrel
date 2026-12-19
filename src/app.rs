@@ -28,11 +28,13 @@ use crate::platform::clipboard::{self, ClipEvent, ClipboardHistory};
 use crate::platform::hotkey::{self, HotkeyService, HotkeyStatus};
 use crate::platform::{open, paths, system};
 use crate::preview::{self, PreviewData, PreviewKind};
-use crate::search::{self, core_search};
+use crate::search;
 use crate::theme::{self, Theme, ACCENTS};
 use crate::usage::UsageStore;
 use crate::util::{expand_tilde, now_unix, truncate_chars};
 use crate::{fonts, icons};
+#[cfg(all(unix, not(target_os = "macos")))]
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 pub const COMPACT_WINDOW_SIZE: [f32; 2] = [620.0, 108.0];
 pub const LAUNCHER_WINDOW_SIZE: [f32; 2] = [760.0, 580.0];
@@ -40,6 +42,7 @@ const COMPACT_SIZE: Vec2 = Vec2::new(620.0, 108.0);
 const LAUNCHER_SIZE: Vec2 = Vec2::new(760.0, 580.0);
 const PREVIEW_WIDTH: f32 = 280.0;
 const SETTINGS_SIZE: Vec2 = Vec2::new(960.0, 740.0);
+const MIN_WINDOW_SIZE: Vec2 = Vec2::new(480.0, 84.0);
 const ROW_HEIGHT: f32 = 60.0;
 const FOOTER_HEIGHT: f32 = 26.0;
 const CONTROL_HEIGHT: f32 = 34.0;
@@ -72,6 +75,14 @@ struct Toast {
 }
 
 #[derive(Clone, Debug)]
+struct HotkeyGuard {
+    key: egui::Key,
+    text: Option<String>,
+    until: Instant,
+    released_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
 struct SettingsMessage {
     text: String,
     error: bool,
@@ -83,6 +94,7 @@ struct Wake {
     toggle: AtomicBool,
     tray_toggle: AtomicBool,
     toggle_token: Mutex<Option<String>>,
+    settings_token: Mutex<Option<String>>,
     show: AtomicBool,
     settings: AtomicBool,
     quit: AtomicBool,
@@ -129,7 +141,12 @@ impl Wake {
         self.repaint();
     }
 
-    fn trigger_settings(&self) {
+    fn trigger_settings_with_token(&self, token: Option<String>) {
+        if let Some(token) = token {
+            if let Ok(mut pending) = self.settings_token.lock() {
+                *pending = Some(token);
+            }
+        }
         self.settings.store(true, Ordering::SeqCst);
         self.repaint();
     }
@@ -154,6 +171,13 @@ impl Wake {
 
     fn take_toggle_token(&self) -> Option<String> {
         self.toggle_token
+            .lock()
+            .ok()
+            .and_then(|mut token| token.take())
+    }
+
+    fn take_settings_token(&self) -> Option<String> {
+        self.settings_token
             .lock()
             .ok()
             .and_then(|mut token| token.take())
@@ -210,6 +234,22 @@ enum FileEvent {
         index: FileIndex,
         error: Option<String>,
     },
+}
+
+struct FileSearchJob {
+    job: u64,
+    generation: u64,
+    query: String,
+    config: Config,
+    files: Arc<FileIndex>,
+    usage: UsageStore,
+}
+
+struct FileSearchResultMsg {
+    job: u64,
+    generation: u64,
+    query: String,
+    outcome: search::FileSearchOutcome,
 }
 
 #[derive(Debug)]
@@ -389,7 +429,7 @@ struct KeyActions {
 pub struct KestrelApp {
     config: Config,
     apps: Vec<AppEntry>,
-    files: FileIndex,
+    files: Arc<FileIndex>,
     extensions: ExtensionManager,
     usage: UsageStore,
     clipboard: ClipboardHistory,
@@ -432,6 +472,13 @@ pub struct KestrelApp {
     file_progress: usize,
     file_error: Option<String>,
 
+    file_search_tx: Sender<FileSearchJob>,
+    file_search_rx: Receiver<FileSearchResultMsg>,
+    _file_search_thread: Option<JoinHandle<()>>,
+    file_search_job: u64,
+    file_search_generation: u64,
+    file_search_cache: HashMap<(u64, String), search::FileSearchOutcome>,
+
     ext_tx: Sender<ExtEvent>,
     ext_rx: Receiver<ExtEvent>,
     pending_action: Option<String>,
@@ -444,6 +491,20 @@ pub struct KestrelApp {
     taskbar_style_applied: bool,
     compact_window: bool,
     positioned: bool,
+    last_requested_size: Option<Vec2>,
+    pending_placement: Option<(Pos2, u8)>,
+    monitor_origin: Pos2,
+    launcher_center: Option<Pos2>,
+    settings_center: Option<Pos2>,
+    window_dragging: bool,
+    startup_focus_requests: u8,
+    hidden_at: Instant,
+    wayland: bool,
+    wayland_display_ptr: Option<usize>,
+    wayland_surface_ptr: Option<usize>,
+    wayland_fallback_token: Option<String>,
+    pending_activation: Option<(String, Instant)>,
+    hotkey_guard: Option<HotkeyGuard>,
     last_show_at: Instant,
     auto_hide_at: Option<Instant>,
     config_dirty: bool,
@@ -519,6 +580,50 @@ impl KestrelApp {
 
         let (ext_tx, ext_rx) = unbounded();
         let (file_tx, file_rx) = unbounded();
+        let (file_search_tx, file_search_job_rx) = unbounded::<FileSearchJob>();
+        let (file_search_res_tx, file_search_rx) = unbounded::<FileSearchResultMsg>();
+        let search_ctx = ctx.clone();
+        let file_search_thread = std::thread::Builder::new()
+            .name("kestrel-file-search".into())
+            .spawn(move || {
+                let mut cache: HashMap<(u64, String), search::FileSearchOutcome> =
+                    HashMap::new();
+                let mut cache_generation = 0u64;
+                while let Ok(mut job) = file_search_job_rx.recv() {
+                    // Coalesce queued keystrokes: only the newest query matters.
+                    while let Ok(newer) = file_search_job_rx.try_recv() {
+                        job = newer;
+                    }
+                    if job.generation != cache_generation {
+                        cache.clear();
+                        cache_generation = job.generation;
+                    }
+                    let key = (job.generation, job.query.clone());
+                    let outcome = if let Some(cached) = cache.get(&key).cloned() {
+                        cached
+                    } else {
+                        let outcome = search::search_files_for_query(
+                            &job.query,
+                            &job.config,
+                            &job.files,
+                            &job.usage,
+                        );
+                        if cache.len() >= 64 {
+                            cache.clear();
+                        }
+                        cache.insert(key, outcome.clone());
+                        outcome
+                    };
+                    let _ = file_search_res_tx.send(FileSearchResultMsg {
+                        job: job.job,
+                        generation: job.generation,
+                        query: job.query,
+                        outcome,
+                    });
+                    search_ctx.request_repaint();
+                }
+            })
+            .ok();
 
         let wake_ipc = wake.clone();
         let ipc_listener = match ipc::start(move |message| match message {
@@ -544,8 +649,8 @@ impl KestrelApp {
         #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         let tray_error = {
             let wake_settings = wake.clone();
-            let tray_settings: Arc<dyn Fn() + Send + Sync> =
-                Arc::new(move || wake_settings.trigger_settings());
+            let tray_settings: Arc<dyn Fn(Option<String>) + Send + Sync> =
+                Arc::new(move |token| wake_settings.trigger_settings_with_token(token));
             let wake_quit = wake.clone();
             let tray_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_quit.trigger_quit());
             match crate::platform::tray::spawn(tray_toggle, tray_settings, tray_quit) {
@@ -566,7 +671,10 @@ impl KestrelApp {
         let wayland_session = hotkey::wayland_session_active();
         #[cfg(not(all(unix, not(target_os = "macos"))))]
         let wayland_session = false;
-        let hide_taskbar = hide_to_tray_enabled(config.hide_to_tray, tray_available, wayland_session);
+        let native_wayland_window =
+            wayland_session && std::env::var_os("KESTREL_XWAYLAND_WINDOW").is_none();
+        let hide_taskbar =
+            hide_to_tray_enabled(config.hide_to_tray, tray_available, native_wayland_window);
         if let Some(message) = tray_error {
             global_notice = Some(match global_notice {
                 Some(existing) => format!("{existing}\n{message}"),
@@ -577,10 +685,16 @@ impl KestrelApp {
         let now = Instant::now();
         let settings_hotkey = config.hotkey.clone();
         let settings_roots = config.file_roots.join("\n");
+        let launcher_center = config
+            .launcher_center
+            .map(|point| Pos2::new(point[0], point[1]));
+        let settings_center = config
+            .settings_center
+            .map(|point| Pos2::new(point[0], point[1]));
         let mut app = Self {
             config,
             apps,
-            files: FileIndex::default(),
+            files: Arc::new(FileIndex::default()),
             extensions,
             usage,
             clipboard,
@@ -618,6 +732,12 @@ impl KestrelApp {
             file_indexing: false,
             file_progress: 0,
             file_error: None,
+            file_search_tx,
+            file_search_rx,
+            _file_search_thread: file_search_thread,
+            file_search_job: 0,
+            file_search_generation: 0,
+            file_search_cache: HashMap::new(),
             ext_tx,
             ext_rx,
             pending_action: None,
@@ -629,6 +749,20 @@ impl KestrelApp {
             taskbar_style_applied: false,
             compact_window: true,
             positioned: false,
+            last_requested_size: None,
+            pending_placement: None,
+            monitor_origin: Pos2::ZERO,
+            launcher_center,
+            settings_center,
+            window_dragging: false,
+            startup_focus_requests: 4,
+            hidden_at: now,
+            wayland: native_wayland_window,
+            wayland_display_ptr: None,
+            wayland_surface_ptr: None,
+            wayland_fallback_token: None,
+            pending_activation: None,
+            hotkey_guard: None,
             last_show_at: now,
             auto_hide_at: None,
             config_dirty: false,
@@ -707,7 +841,8 @@ impl KestrelApp {
             match event {
                 FileEvent::CacheLoaded { job, index } => {
                     if job == self.file_job_id {
-                        self.files = index;
+                        self.files = Arc::new(index);
+                        self.bump_file_search_generation();
                         self.file_progress = self.files.entries.len();
                         refresh = true;
                     }
@@ -722,7 +857,8 @@ impl KestrelApp {
                         self.file_indexing = false;
                         self.file_error = error;
                         self.file_progress = index.entries.len();
-                        self.files = index;
+                        self.files = Arc::new(index);
+                        self.bump_file_search_generation();
                         refresh = true;
                     }
                 }
@@ -848,17 +984,32 @@ impl KestrelApp {
     fn update_results(&mut self, _ctx: &Context) {
         let started = Instant::now();
         let query = self.query.clone();
-        if let Some(result) =
-            search::extension_search(&query, &self.extensions, self.config.max_results)
+        self.file_search_job = self.file_search_job.wrapping_add(1);
+        let job = self.file_search_job;
+        let trimmed = query.trim().to_string();
+        if let Some(outcome) = self
+            .file_search_cache
+            .get(&(self.file_search_generation, trimmed.clone()))
+            .cloned()
         {
-            self.section = result.section;
-            self.set_results(result.items);
+            self.apply_file_search_outcome(&query, outcome);
+            self.last_search_ms = started.elapsed().as_secs_f32() * 1000.0;
+            return;
+        }
+        if let Some(placeholder) = search::pending_file_search(&query) {
+            self.section = placeholder.section;
+            self.set_results(placeholder.items);
         } else {
-            let result = core_search(
+            let ready = self.files.ready;
+            let extension =
+                search::extension_search(&query, &self.extensions, self.config.max_results);
+            let result = search::core_search_with_files_and_extension(
                 &query,
                 &self.config,
                 &self.apps,
-                &self.files,
+                &[],
+                ready,
+                extension,
                 &self.usage,
                 &self.clipboard,
                 &self.config.snippets,
@@ -866,7 +1017,63 @@ impl KestrelApp {
             self.section = result.section;
             self.set_results(result.items);
         }
+        if !trimmed.is_empty() && !trimmed.starts_with('>') {
+            let _ = self.file_search_tx.send(FileSearchJob {
+                job,
+                generation: self.file_search_generation,
+                query: trimmed,
+                config: self.config.clone(),
+                files: self.files.clone(),
+                usage: self.usage.clone(),
+            });
+        }
         self.last_search_ms = started.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn apply_file_search_outcome(&mut self, query: &str, outcome: search::FileSearchOutcome) {
+        match outcome {
+            search::FileSearchOutcome::Exclusive(result) => {
+                self.section = result.section;
+                self.set_results(result.items);
+            }
+            search::FileSearchOutcome::Append(items) => {
+                let ready = self.files.ready;
+                let extension =
+                    search::extension_search(query, &self.extensions, self.config.max_results);
+                let result = search::core_search_with_files_and_extension(
+                    query,
+                    &self.config,
+                    &self.apps,
+                    &items,
+                    ready,
+                    extension,
+                    &self.usage,
+                    &self.clipboard,
+                    &self.config.snippets,
+                );
+                self.section = result.section;
+                self.set_results(result.items);
+            }
+        }
+    }
+
+    fn poll_file_search_results(&mut self, ctx: &Context) {
+        while let Ok(message) = self.file_search_rx.try_recv() {
+            if message.job != self.file_search_job
+                || message.generation != self.file_search_generation
+                || message.query != self.query.trim()
+            {
+                continue;
+            }
+            let key = (message.generation, message.query.clone());
+            if self.file_search_cache.len() >= 64 {
+                self.file_search_cache.clear();
+            }
+            self.file_search_cache.insert(key, message.outcome.clone());
+            let query = message.query;
+            self.apply_file_search_outcome(&query, message.outcome);
+            ctx.request_repaint();
+        }
     }
 
     fn set_results(&mut self, items: Vec<LauncherItem>) {
@@ -1182,7 +1389,8 @@ impl KestrelApp {
                 self.update_results(ctx);
             }
             Action::ReindexFiles => {
-                self.files = FileIndex::default();
+                self.files = Arc::new(FileIndex::default());
+                self.bump_file_search_generation();
                 self.start_file_index(ctx, false);
                 self.show_toast(ToastKind::Info, "Rebuilding the file index…");
                 self.update_results(ctx);
@@ -1208,6 +1416,12 @@ impl KestrelApp {
     fn record_usage(&mut self, id: &str) {
         self.usage.record(id);
         let _ = self.usage.save();
+        self.bump_file_search_generation();
+    }
+
+    fn bump_file_search_generation(&mut self) {
+        self.file_search_generation = self.file_search_generation.wrapping_add(1);
+        self.file_search_cache.clear();
     }
 
     fn secondary_copy(&mut self) {
@@ -1371,17 +1585,18 @@ impl KestrelApp {
 
     fn launcher_size(&self) -> Vec2 {
         if self.preview_open {
-            Vec2::new(LAUNCHER_SIZE.x + PREVIEW_WIDTH + 12.0, LAUNCHER_SIZE.y)
+            // Keep the result list at its normal width: add the preview's
+            // content width, its frame margins and the column gap.
+            Vec2::new(LAUNCHER_SIZE.x + PREVIEW_WIDTH + 36.0, LAUNCHER_SIZE.y)
         } else {
             LAUNCHER_SIZE
         }
     }
 
     fn apply_launcher_size(&mut self, ctx: &Context) {
-        if self.in_settings || self.query.trim().is_empty() {
+        if self.in_settings || self.should_use_compact() {
             return;
         }
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.launcher_size()));
         self.position_window(ctx, false);
         ctx.request_repaint();
     }
@@ -1430,8 +1645,10 @@ impl KestrelApp {
                         new_height,
                         image::imageops::FilterType::Triangle,
                     );
-                    let color =
-                        egui::ColorImage::from_rgba_unmultiplied([new_width as usize, new_height as usize], resized.as_raw());
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [new_width as usize, new_height as usize],
+                        resized.as_raw(),
+                    );
                     let texture = ctx.load_texture(
                         format!("kestrel-preview:{}", path.display()),
                         color,
@@ -1482,6 +1699,7 @@ impl KestrelApp {
         }
         self.apps = apps::scan_applications();
         self.extensions.reload();
+        self.bump_file_search_generation();
         self.icon_cache.clear();
         self.icon_failed.clear();
         self.confirm_remove = None;
@@ -1595,6 +1813,7 @@ impl KestrelApp {
         match self.config.save() {
             Ok(()) => {
                 self.config_dirty = false;
+                self.bump_file_search_generation();
                 true
             }
             Err(error) => {
@@ -1630,19 +1849,48 @@ impl KestrelApp {
         if self.pending_action.is_some() {
             return;
         }
+        let was_settings = self.in_settings;
+        self.capture_current_center(ctx, was_settings, true);
+        self.window_dragging = false;
         if self.config_dirty {
             let _ = self.save_config_now();
         }
-        // The launcher content is cleared and not repainted while hidden.
-        // Minimizing (instead of hiding the native window) keeps the winit
-        // event loop repainting so tray/hotkey wake flags are processed; when
-        // "Hide window to tray" is enabled the taskbar tab is removed, so only
-        // the tray icon remains while idle.
-        if self.hide_taskbar {
-            crate::platform::tray::minimize_to_tray();
+        self.pending_placement = None;
+        self.pending_activation = None;
+        self.hotkey_guard = None;
+        // X11/Windows minimize the window so the native event loop keeps
+        // delivering wake events. On Wayland winit has no unmap operation and
+        // ignores Visible/Minimized(false), so do NOT minimize: once minimized
+        // a winit Wayland window can only be restored by a compositor-accepted
+        // activation token, and if the compositor rejects the token the
+        // launcher becomes unreachable. Keep the surface mapped as a 1x1
+        // transparent click-through window instead; it can always be restored
+        // by resizing, independent of activation token policy.
+        if self.wayland {
+            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(true));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                egui::viewport::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1.0, 1.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1.0, 1.0)));
+            self.last_requested_size = Some(Vec2::new(1.0, 1.0));
+        } else {
+            if self.hide_taskbar {
+                crate::platform::tray::minimize_to_tray();
+            }
+            // X11 iconify hints can be ignored by some window managers for
+            // undecorated skip-taskbar windows. Unmapping the window is
+            // reliable there; the winit proxy still delivers wake events.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         self.hidden = true;
+        self.hidden_at = Instant::now();
         self.hidden_focus_lost = ctx.input(|input| input.viewport().focused) != Some(true);
         self.query.clear();
         self.results.clear();
@@ -1654,13 +1902,17 @@ impl KestrelApp {
         self.preview_cache = None;
         self.preview_texture = None;
         self.action_palette = None;
+        if self.wayland {
+            ctx.request_repaint();
+        }
     }
 
     fn show_window(&mut self, ctx: &Context) {
         self.hidden = false;
         self.hidden_focus_lost = false;
         self.in_settings = false;
-        self.compact_window = true;
+        self.window_dragging = false;
+        self.startup_focus_requests = self.startup_focus_requests.max(4);
         self.query.clear();
         self.selected = 0;
         self.auto_hide_at = None;
@@ -1669,15 +1921,24 @@ impl KestrelApp {
         self.preview_texture = None;
         self.action_palette = None;
         self.last_show_at = Instant::now();
+        self.compact_window = self.should_use_compact();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        if self.wayland {
+            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(false));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MIN_WINDOW_SIZE));
+            // winit ignores this on Wayland, but send it anyway so an older
+            // minimized surface gets a chance to recover if we were started
+            // by a build that minimized before this fix.
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
         if self.hide_taskbar {
             crate::platform::tray::set_taskbar_tab_visible(false);
         }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(COMPACT_SIZE));
         self.position_window(ctx, false);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.input_focus_pending = true;
@@ -1685,21 +1946,27 @@ impl KestrelApp {
         ctx.request_repaint();
     }
 
+    /// With no query, the launcher stays compact unless there are favorites to
+    /// show below the search field.
+    fn should_use_compact(&self) -> bool {
+        use_compact_window(&self.query, !self.config.favorites.is_empty())
+    }
+
     fn sync_launcher_size(&mut self, ctx: &Context) {
         if self.in_settings {
             return;
         }
-        let compact = self.query.trim().is_empty();
-        if compact == self.compact_window {
-            return;
-        }
-        self.compact_window = compact;
-        let size = if compact {
+        let compact = self.should_use_compact();
+        let base = if compact {
             COMPACT_SIZE
         } else {
             self.launcher_size()
         };
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        let size = self.fit_window_size(ctx, base);
+        if compact == self.compact_window && self.last_requested_size == Some(size) {
+            return;
+        }
+        self.compact_window = compact;
         self.position_window(ctx, false);
         ctx.request_repaint();
     }
@@ -1708,8 +1975,13 @@ impl KestrelApp {
     /// current query, section or settings page.
     fn raise_window(&mut self, ctx: &Context) {
         self.hidden = false;
+        self.window_dragging = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        if self.wayland {
+            ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(false));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
         if self.hide_taskbar {
             crate::platform::tray::set_taskbar_tab_visible(false);
         }
@@ -1717,10 +1989,35 @@ impl KestrelApp {
             egui::viewport::WindowLevel::AlwaysOnTop,
         ));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.startup_focus_requests = self.startup_focus_requests.max(4);
+        ctx.request_repaint_after(Duration::from_millis(40));
         self.input_focus_pending = true;
         self.last_show_at = Instant::now();
         self.auto_hide_at = None;
         ctx.request_repaint();
+    }
+
+    fn schedule_activation(&mut self, ctx: &Context, token: Option<String>) {
+        if self.wayland {
+            if let Some(token) = token {
+                // Let egui/winit process the resize/resize/map commands from
+                // this frame before asking the compositor to activate the
+                // surface; applying the token in the same frame is racy.
+                self.pending_activation =
+                    Some((token, Instant::now() + Duration::from_millis(35)));
+                ctx.request_repaint_after(Duration::from_millis(35));
+            } else {
+                // No host token was provided (for example an IPC show). The
+                // compositor still shows the window; ask for attention as a
+                // best-effort focus fallback.
+                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        } else if token.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1737,27 +2034,145 @@ impl KestrelApp {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     fn apply_activation_token(&mut self, _ctx: &Context, _frame: &eframe::Frame, _token: &str) {}
 
+    fn monitor_size(ctx: &Context) -> Option<Vec2> {
+        ctx.input(|input| input.viewport().monitor_size)
+            .filter(|size| size.x > 1.0 && size.y > 1.0)
+    }
+
+    fn fit_window_size(&self, ctx: &Context, size: Vec2) -> Vec2 {
+        match Self::monitor_size(ctx) {
+            Some(monitor) => Self::fit_size_to_monitor(size, monitor),
+            None => size,
+        }
+    }
+
+    fn fit_size_to_monitor(size: Vec2, monitor: Vec2) -> Vec2 {
+        Vec2::new(
+            size.x.min((monitor.x - 24.0).max(320.0)),
+            size.y.min((monitor.y - 24.0).max(84.0)),
+        )
+    }
+
+    fn request_window_size(&mut self, ctx: &Context, size: Vec2) {
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        self.last_requested_size = Some(size);
+    }
+
+    fn monitor_bounds_for_mode(&mut self, ctx: &Context, settings: bool) -> Option<(Pos2, Vec2)> {
+        let monitor_size = Self::monitor_size(ctx)?;
+        let saved = if settings {
+            self.settings_center
+        } else {
+            self.launcher_center
+        };
+        let window_center = ctx
+            .input(|input| input.viewport().outer_rect)
+            .map(|rect| rect.center());
+        let reference = saved
+            .or(window_center)
+            .unwrap_or(Pos2::new(self.monitor_origin.x + 1.0, self.monitor_origin.y + 1.0));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if !self.wayland {
+            let ppp = ctx.pixels_per_point();
+            if let Some((origin, size)) = x11_monitor_bounds_at(
+                reference.x as f64 * ppp as f64,
+                reference.y as f64 * ppp as f64,
+                ppp,
+            ) {
+                self.monitor_origin = origin;
+                return Some((origin, size));
+            }
+        }
+        let _ = reference;
+        Some((self.monitor_origin, monitor_size))
+    }
+
     fn position_window(&mut self, ctx: &Context, settings: bool) {
-        let size = if settings {
+        let Some((origin, monitor)) = self.monitor_bounds_for_mode(ctx, settings) else {
+            return;
+        };
+        let base = if settings {
             SETTINGS_SIZE
         } else if self.compact_window {
             COMPACT_SIZE
         } else {
-            LAUNCHER_SIZE
+            self.launcher_size()
         };
-        if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
-            let x = ((monitor.x - size.x) * 0.5).max(0.0);
-            let y = if settings {
-                ((monitor.y - size.y) * 0.5).max(0.0)
-            } else {
-                (monitor.y * 0.16).max(0.0)
-            };
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
-            self.positioned = true;
+        let size = Self::fit_size_to_monitor(base, monitor);
+        self.request_window_size(ctx, size);
+        let saved = if settings {
+            self.settings_center
+        } else {
+            self.launcher_center
+        };
+        // Both windows default to the exact center of the current monitor.
+        let desired = saved.unwrap_or(Pos2::new(
+            origin.x + monitor.x * 0.5,
+            origin.y + monitor.y * 0.5,
+        ));
+        let half = Vec2::new(size.x * 0.5, size.y * 0.5);
+        let min_center = Pos2::new(origin.x + half.x, origin.y + half.y);
+        let max_center = Pos2::new(
+            (origin.x + monitor.x - half.x).max(min_center.x),
+            (origin.y + monitor.y - half.y).max(min_center.y),
+        );
+        let center = Pos2::new(
+            desired.x.clamp(min_center.x, max_center.x),
+            desired.y.clamp(min_center.y, max_center.y),
+        );
+        let top_left = Pos2::new(center.x - half.x, center.y - half.y);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(top_left));
+        self.positioned = true;
+        self.pending_placement = Some((top_left, 2));
+    }
+
+    fn store_window_center(&mut self, settings: bool, center: Pos2, persist: bool) {
+        let slot = if settings {
+            &mut self.settings_center
+        } else {
+            &mut self.launcher_center
+        };
+        let changed = slot.map_or(true, |old| (old - center).length() > 0.5);
+        if changed {
+            *slot = Some(center);
+            if persist {
+                let config_slot = if settings {
+                    &mut self.config.settings_center
+                } else {
+                    &mut self.config.launcher_center
+                };
+                *config_slot = Some([center.x, center.y]);
+                self.mark_config_dirty();
+            }
+        }
+    }
+
+    fn capture_current_center(&mut self, ctx: &Context, settings: bool, persist: bool) {
+        if self.hidden || self.pending_placement.is_some() {
+            return;
+        }
+        let Some(rect) = ctx.input(|input| input.viewport().outer_rect) else {
+            return;
+        };
+        let center = rect.center();
+        self.store_window_center(settings, center, persist);
+    }
+
+    fn update_window_drag(&mut self, ctx: &Context) {
+        if !self.window_dragging {
+            return;
+        }
+        self.capture_current_center(ctx, self.in_settings, true);
+        if !ctx.input(|input| input.pointer.primary_down()) {
+            self.window_dragging = false;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
 
     fn open_settings(&mut self, ctx: &Context, tab: SettingsTab) {
+        self.capture_current_center(ctx, false, true);
+        self.window_dragging = false;
         self.in_settings = true;
         self.compact_window = false;
         self.settings_tab = tab;
@@ -1771,23 +2186,34 @@ impl KestrelApp {
         self.query.clear();
         self.input_focus_pending = false;
         self.auto_hide_at = None;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(SETTINGS_SIZE));
         self.position_window(ctx, true);
+        self.startup_focus_requests = self.startup_focus_requests.max(4);
+        ctx.request_repaint_after(Duration::from_millis(40));
         ctx.request_repaint();
     }
 
     fn close_settings(&mut self, ctx: &Context) {
+        let pending_hotkey = self.settings_hotkey.trim().to_string();
+        if !pending_hotkey.is_empty()
+            && pending_hotkey != self.config.hotkey
+            && self.pending_portal_hotkey.as_deref() != Some(pending_hotkey.as_str())
+        {
+            if !self.save_and_apply_hotkey(ctx) {
+                return;
+            }
+        }
+        self.capture_current_center(ctx, true, true);
+        self.window_dragging = false;
         if self.config_dirty && !self.save_config_now() {
             return;
         }
         self.in_settings = false;
-        self.compact_window = true;
         self.query.clear();
+        self.compact_window = self.should_use_compact();
         self.selected = 0;
         self.settings_message = None;
         self.confirm_remove = None;
         self.hotkey_recording = false;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(COMPACT_SIZE));
         self.position_window(ctx, false);
         self.last_show_at = Instant::now();
         self.input_focus_pending = true;
@@ -1796,7 +2222,7 @@ impl KestrelApp {
         ctx.request_repaint();
     }
 
-    fn save_and_apply_hotkey(&mut self, ctx: &Context) {
+    fn save_and_apply_hotkey(&mut self, ctx: &Context) -> bool {
         let spec = self.settings_hotkey.trim().to_string();
         let portal = self.hotkey.is_portal();
         match self.hotkey.register(&spec) {
@@ -1820,17 +2246,107 @@ impl KestrelApp {
                     self.save_config_now();
                 }
                 ctx.request_repaint();
+                true
             }
             Err(error) => {
                 self.settings_message = Some(SettingsMessage {
                     text: error,
                     error: true,
                 });
+                false
+            }
+        }
+    }
+
+    fn begin_hotkey_guard(&mut self) {
+        self.hotkey_guard = hotkey_guard_from_spec(&self.config.hotkey);
+    }
+
+    fn suppress_hotkey_key(&mut self, ctx: &Context) {
+        const QUIET_AFTER_RELEASE: Duration = Duration::from_millis(110);
+        let now = Instant::now();
+        let Some(guard) = self.hotkey_guard.clone() else {
+            return;
+        };
+        if now >= guard.until {
+            self.hotkey_guard = None;
+            return;
+        }
+        if let Some(released_at) = guard.released_at {
+            if now.duration_since(released_at) >= QUIET_AFTER_RELEASE {
+                self.hotkey_guard = None;
+                return;
+            }
+        }
+        let mut finished = false;
+        let mut guard_activity = false;
+        let mut guard_released = false;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } if *key == guard.key => {
+                    guard_activity = true;
+                    false
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if *key == guard.key => {
+                    guard_released = true;
+                    true
+                }
+                egui::Event::Text(text)
+                    if !text.is_empty()
+                        && guard.text.as_deref().is_some_and(|expected| {
+                            if expected == " " {
+                                text.chars().all(|ch| ch == ' ')
+                            } else {
+                                text.eq_ignore_ascii_case(expected)
+                            }
+                        }) =>
+                {
+                    guard_activity = true;
+                    false
+                }
+                egui::Event::Text(text)
+                    if !text.is_empty() && text.chars().any(|ch| ch != ' ') =>
+                {
+                    // The user started typing a real query; stop suppressing.
+                    finished = true;
+                    true
+                }
+                _ => true,
+            });
+        });
+        if finished {
+            self.hotkey_guard = None;
+            return;
+        }
+        if let Some(guard) = self.hotkey_guard.as_mut() {
+            if guard_activity {
+                guard.released_at = None;
+            } else if guard_released {
+                guard.released_at = Some(now);
+            }
+            let deadline = guard
+                .released_at
+                .map(|released_at| released_at + QUIET_AFTER_RELEASE)
+                .unwrap_or(guard.until)
+                .min(guard.until);
+            if now >= deadline {
+                self.hotkey_guard = None;
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
         }
     }
 
     fn handle_launcher_keys(&mut self, ctx: &Context) {
+        self.suppress_hotkey_key(ctx);
         if self.pending_action.is_some() {
             let quit =
                 ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q));
@@ -1943,7 +2459,7 @@ impl KestrelApp {
             self.hide_window(ctx);
             return;
         }
-        if self.query.trim().is_empty() {
+        if self.compact_window {
             return;
         }
         if actions.palette {
@@ -2015,10 +2531,13 @@ impl KestrelApp {
                     });
                     return;
                 }
-                if let Some(spec) = format_recorded_hotkey(key, &modifiers) {
+                let super_pressed = crate::platform::hotkey::super_key_pressed();
+                if let Some(spec) =
+                    format_recorded_hotkey_with_super(key, &modifiers, super_pressed)
+                {
                     self.hotkey_recording = false;
                     self.settings_hotkey = spec;
-                    self.save_and_apply_hotkey(ctx);
+                    let _ = self.save_and_apply_hotkey(ctx);
                     return;
                 }
             }
@@ -2057,6 +2576,9 @@ impl KestrelApp {
                     .shadow(theme.shadow);
                 let response = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if install_drag_region(ctx, ui, "kestrel_launcher_drag") {
+                        self.window_dragging = true;
+                    }
                     let width = ui.available_width();
                     let mut clicked_index: Option<usize> = None;
 
@@ -2179,7 +2701,7 @@ impl KestrelApp {
                         self.open_settings(ctx, SettingsTab::General);
                         return;
                     }
-                    if self.query.trim().is_empty() {
+                    if self.compact_window {
                         return;
                     }
                     // Hairline under the search bar.
@@ -2234,7 +2756,7 @@ impl KestrelApp {
                         None
                     };
                     let preview_width = if self.preview_open {
-                        PREVIEW_WIDTH + 12.0
+                        PREVIEW_WIDTH + 24.0 + 12.0
                     } else {
                         0.0
                     };
@@ -2414,19 +2936,56 @@ impl KestrelApp {
                     let (footer_rect, _) = ui.allocate_exact_size(Vec2::new(width, footer_h), Sense::hover());
                     {
                         let painter = ui.painter().clone();
-                        let hints = if cfg!(target_os = "macos") {
-                            "↑↓  ·  Enter Open  ·  Option+Enter Reveal  ·  Cmd+Enter Copy  ·  Cmd+K Actions  ·  Cmd+P Preview  ·  Esc Hide"
+                        let (status, spinning) = self.footer_status();
+                        let status_font = egui::FontId::proportional(11.0);
+                        let status_galley = painter.layout_no_wrap(
+                            status.clone(),
+                            status_font.clone(),
+                            theme.faint,
+                        );
+                        let status_reserved = status_galley.size().x
+                            + if spinning { 24.0 } else { 10.0 };
+                        let hints_right =
+                            (footer_rect.right() - status_reserved).max(footer_rect.left() + 2.0);
+                        let hints_clip = Rect::from_min_max(
+                            Pos2::new(footer_rect.left(), footer_rect.top()),
+                            Pos2::new(hints_right, footer_rect.bottom()),
+                        );
+                        let hints_font = egui::FontId::proportional(11.0);
+                        let (full_hints, compact_hints) = if cfg!(target_os = "macos") {
+                            (
+                                "↑↓  ·  Enter Open  ·  Option+Enter Reveal  ·  Cmd+Enter Copy  ·  Cmd+K Actions  ·  Cmd+P Preview  ·  Esc Hide",
+                                "↑↓  ·  Enter Open  ·  Cmd+K Actions  ·  Esc Hide",
+                            )
                         } else {
-                            "↑↓  ·  Enter Open  ·  Alt+Enter Reveal  ·  Ctrl+Enter Copy  ·  Ctrl+K Actions  ·  Ctrl+P Preview  ·  Esc Hide"
+                            (
+                                "↑↓  ·  Enter Open  ·  Alt+Enter Reveal  ·  Ctrl+Enter Copy  ·  Ctrl+K Actions  ·  Ctrl+P Preview  ·  Esc Hide",
+                                "↑↓  ·  Enter Open  ·  Ctrl+K Actions  ·  Esc Hide",
+                            )
                         };
-                        painter.text(
+                        let available_hints_width =
+                            (hints_right - footer_rect.left() - 4.0).max(0.0);
+                        let hints = if painter
+                            .layout_no_wrap(
+                                full_hints.to_string(),
+                                hints_font.clone(),
+                                theme.faint,
+                            )
+                            .size()
+                            .x
+                            <= available_hints_width
+                        {
+                            full_hints
+                        } else {
+                            compact_hints
+                        };
+                        painter.with_clip_rect(hints_clip).text(
                             Pos2::new(footer_rect.left() + 2.0, footer_rect.center().y),
                             Align2::LEFT_CENTER,
                             hints,
-                            egui::FontId::proportional(11.0),
+                            hints_font,
                             theme.faint,
                         );
-                        let (status, spinning) = self.footer_status();
                         if spinning {
                             let phase = ctx.input(|input| input.time) as f32;
                             icons::paint_spinner(
@@ -2440,15 +2999,16 @@ impl KestrelApp {
                                 Pos2::new(footer_rect.right() - 22.0, footer_rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 status,
-                                egui::FontId::proportional(11.0),
+                                status_font,
                                 theme.faint,
                             );
                         } else {
-                            painter.text(
-                                Pos2::new(footer_rect.right() - 2.0, footer_rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                status,
-                                egui::FontId::proportional(11.0),
+                            painter.galley(
+                                Pos2::new(
+                                    footer_rect.right() - 2.0 - status_galley.size().x,
+                                    footer_rect.center().y - status_galley.size().y * 0.5,
+                                ),
+                                status_galley,
                                 theme.faint,
                             );
                         }
@@ -2688,6 +3248,9 @@ impl KestrelApp {
                     .shadow(theme.shadow);
                 frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if install_drag_region(ctx, ui, "kestrel_settings_drag") {
+                        self.window_dragging = true;
+                    }
                     let width = ui.available_width();
                     let (header_rect, _) =
                         ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
@@ -2965,7 +3528,7 @@ impl KestrelApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                ui.add_sized(
+                let hotkey_edit = ui.add_sized(
                     [240.0, CONTROL_HEIGHT],
                     TextEdit::singleline(&mut self.settings_hotkey)
                         .id(Id::new("settings_hotkey"))
@@ -2974,6 +3537,12 @@ impl KestrelApp {
                         .vertical_align(Align::Center)
                         .hint_text("Ctrl+Space"),
                 );
+                let submitted = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if hotkey_edit.lost_focus()
+                    && (submitted || self.settings_hotkey.trim() != self.config.hotkey)
+                {
+                    apply_hotkey = true;
+                }
                 if ui
                     .add(
                         Button::new(RichText::new("Apply").color(theme.on_accent))
@@ -3021,7 +3590,7 @@ impl KestrelApp {
             );
         });
         if apply_hotkey {
-            self.save_and_apply_hotkey(ctx);
+            let _ = self.save_and_apply_hotkey(ctx);
         }
 
         let mut startup_value = self.autostart_enabled;
@@ -3194,9 +3763,7 @@ impl KestrelApp {
             self.config.aliases.push(Alias {
                 name: "New alias".into(),
                 keyword: "alias".into(),
-                action: ShortcutAction::Path {
-                    path: "~/".into(),
-                },
+                action: ShortcutAction::Path { path: "~/".into() },
             });
             shortcuts_changed = true;
         }
@@ -3534,7 +4101,8 @@ impl KestrelApp {
                 .collect();
             self.config.file_roots = roots;
             self.save_config_now();
-            self.files = FileIndex::default();
+            self.files = Arc::new(FileIndex::default());
+            self.bump_file_search_generation();
             self.start_file_index(ctx, false);
             self.settings_message = Some(SettingsMessage {
                 text: "File index rebuild started in the background".into(),
@@ -3585,7 +4153,8 @@ impl KestrelApp {
         });
         if reindex {
             self.save_config_now();
-            self.files = FileIndex::default();
+            self.files = Arc::new(FileIndex::default());
+            self.bump_file_search_generation();
             self.start_file_index(ctx, false);
             self.settings_message = Some(SettingsMessage {
                 text: "File index rebuild started".into(),
@@ -4316,12 +4885,52 @@ impl eframe::App for KestrelApp {
             ));
             self.window_icon_applied = true;
         }
+        // Detect the actual backend used by winit: an XWayland session can run
+        // the X11 backend even though the desktop session is Wayland, in which
+        // case X11 positioning/hiding works normally.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Ok(handle) = frame.window_handle() {
+            match handle.as_raw() {
+                RawWindowHandle::Wayland(surface) => {
+                    self.wayland = true;
+                    self.wayland_surface_ptr = Some(surface.surface.as_ptr() as usize);
+                    if let Ok(display_handle) = frame.display_handle() {
+                        if let RawDisplayHandle::Wayland(display) = display_handle.as_raw() {
+                            self.wayland_display_ptr = Some(display.display.as_ptr() as usize);
+                        }
+                    }
+                }
+                RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => {
+                    self.wayland = false;
+                    self.wayland_display_ptr = None;
+                    self.wayland_surface_ptr = None;
+                }
+                _ => {}
+            }
+        }
+        // Apply a queued Wayland activation only after the frame that changed
+        // the window size/visibility has been processed by winit.
+        if let Some((_, ready_at)) = self.pending_activation.as_ref() {
+            let now = Instant::now();
+            if now >= *ready_at {
+                if let Some((token, _)) = self.pending_activation.take() {
+                    self.apply_activation_token(ctx, frame, &token);
+                }
+            } else if let Some(remaining) = ready_at.checked_duration_since(now) {
+                ctx.request_repaint_after(remaining);
+            }
+        }
         let show_requested = self.wake.take_show();
         let toggle_requested = self.wake.take_toggle();
         let tray_toggle_requested = self.wake.take_tray_toggle();
         let settings_requested = self.wake.take_settings();
         let activation_token = if toggle_requested || tray_toggle_requested {
             self.wake.take_toggle_token()
+        } else {
+            None
+        };
+        let settings_token = if settings_requested {
+            self.wake.take_settings_token()
         } else {
             None
         };
@@ -4338,6 +4947,11 @@ impl eframe::App for KestrelApp {
                 toggle_requested && toggle_should_hide(self.hidden, focused, minimized)
             };
             if hide_for_toggle {
+                if self.wayland && activation_token.is_some() {
+                    // Reuse the host token for the next show instead of
+                    // requesting a new one from the compositor.
+                    self.wayland_fallback_token = activation_token.clone();
+                }
                 self.hide_window(ctx);
             } else if self.hidden {
                 self.show_window(ctx);
@@ -4345,16 +4959,19 @@ impl eframe::App for KestrelApp {
                 self.raise_window(ctx);
             }
             if !hide_for_toggle {
-                if let Some(token) = activation_token.as_deref() {
-                    self.apply_activation_token(ctx, frame, token);
-                } else if self.hotkey.is_portal() {
-                    // No portal activation token was handed over (for example
-                    // an IPC show). Ask the compositor for attention as a
-                    // best-effort fallback on Wayland.
-                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
+                // The global shortcut's own key can still be held/repeating
+                // when the launcher receives focus (for example Alt+Space or
+                // Ctrl+K), causing that key/text to be inserted into the
+                // search box. Suppress just that key until release, the user
+                // starts typing another character, or a short timeout.
+                if show_requested || toggle_requested {
+                    self.begin_hotkey_guard();
                 }
+                let mut token = activation_token;
+                if self.wayland && token.is_none() {
+                    token = self.wayland_fallback_token.take();
+                }
+                self.schedule_activation(ctx, token);
             }
         }
         if settings_requested {
@@ -4366,27 +4983,31 @@ impl eframe::App for KestrelApp {
             } else {
                 self.open_settings(ctx, SettingsTab::General);
             }
+            let mut token = settings_token;
+            if self.wayland && token.is_none() {
+                token = self.wayland_fallback_token.take();
+            }
+            self.schedule_activation(ctx, token);
         }
         self.poll_hotkey_status(ctx);
         if self.hidden {
-            let (focused, minimized, interacted) = ctx.input(|input| {
+            let (focused, minimized) = ctx.input(|input| {
                 let viewport = input.viewport();
-                let interacted = input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::PointerButton { .. }
-                            | egui::Event::Key { .. }
-                            | egui::Event::Text(_)
-                            | egui::Event::PointerMoved(_)
-                    )
-                });
-                (viewport.focused, viewport.minimized, interacted)
+                (viewport.focused, viewport.minimized)
             });
             if focused == Some(false) || minimized == Some(true) {
                 self.hidden_focus_lost = true;
             }
+            // The key/pointer release that follows the hide gesture arrives in
+            // the next frame; never treat it as a request to show the window.
+            // Typing while hidden must not reopen the launcher: only explicit
+            // wake requests (tray, hotkey, IPC) or the user refocusing the
+            // window from the taskbar bring it back.
+            let recently_hidden = self.hidden_at.elapsed() < Duration::from_millis(250);
             if minimized != Some(true)
-                && (interacted || (focused == Some(true) && self.hidden_focus_lost))
+                && !recently_hidden
+                && focused == Some(true)
+                && self.hidden_focus_lost
             {
                 // The user restored the window via the taskbar/dock or the
                 // window manager. Treat it as a fresh launcher invocation.
@@ -4412,7 +5033,9 @@ impl eframe::App for KestrelApp {
                 ctx.request_repaint();
             }
         }
+        self.sync_launcher_size(ctx);
         self.poll_file_events(ctx);
+        self.poll_file_search_results(ctx);
         self.poll_clipboard_events(ctx);
         self.poll_extension_events(ctx);
         if self.in_settings {
@@ -4421,7 +5044,28 @@ impl eframe::App for KestrelApp {
             self.handle_launcher_keys(ctx);
         }
         if self.hidden {
+            self.pending_placement = None;
             return;
+        }
+        if let Some((position, remaining)) = self.pending_placement {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
+            if remaining > 1 {
+                self.pending_placement = Some((position, remaining - 1));
+                ctx.request_repaint_after(Duration::from_millis(24));
+            } else {
+                self.pending_placement = None;
+            }
+        }
+        if self.startup_focus_requests > 0 {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if !self.wayland {
+                x11_raise_and_focus(frame);
+            }
+            self.startup_focus_requests -= 1;
+            if self.startup_focus_requests > 0 {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
         }
         let theme = Theme::from_config(&self.config);
         theme.apply(ctx);
@@ -4434,6 +5078,7 @@ impl eframe::App for KestrelApp {
                 self.ui_action_palette(ctx, &theme);
             }
         }
+        self.update_window_drag(ctx);
         self.post_frame(ctx);
     }
 
@@ -4452,6 +5097,107 @@ impl eframe::App for KestrelApp {
 // Small UI helpers
 // ---------------------------------------------------------------------------
 
+/// Turn a non-interactive background area into a window-drag handle. Widgets
+/// added afterwards (search field, buttons, tabs, rows) win the hit test, so
+/// dragging only starts from empty chrome.
+fn install_drag_region(ctx: &Context, ui: &Ui, id: &str) -> bool {
+    let response = ui.interact(ui.max_rect(), Id::new(id), Sense::click_and_drag());
+    let started = response.drag_started();
+    if started {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    started
+}
+
+/// Return the logical origin and size of the X11 RandR monitor containing the
+/// given physical point, falling back to the primary monitor. Wayland does not
+/// expose global window coordinates.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn x11_raise_and_focus(frame: &eframe::Frame) {
+    use raw_window_handle::HasWindowHandle;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, StackMode,
+    };
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    let window = match handle.as_raw() {
+        RawWindowHandle::Xlib(window) => window.window as u32,
+        RawWindowHandle::Xcb(window) => window.window.get(),
+        _ => return,
+    };
+    let Ok((connection, screen_num)) = x11rb::connect(None) else {
+        return;
+    };
+    let root = connection.setup().roots[screen_num].root;
+    let Ok(active_atom) = connection.intern_atom(false, b"_NET_ACTIVE_WINDOW") else {
+        return;
+    };
+    let Ok(active_atom) = active_atom.reply().map(|reply| reply.atom) else {
+        return;
+    };
+    let message = ClientMessageEvent::new(32, window, active_atom, [1, 0, 0, 0, 0]);
+    let _ = connection.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        message,
+    );
+    let _ = connection.configure_window(
+        window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    );
+    let _ = connection.set_input_focus(
+        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+        window,
+        x11rb::CURRENT_TIME,
+    );
+    let _ = connection.flush();
+}
+
+fn x11_monitor_bounds_at(x: f64, y: f64, ppp: f32) -> Option<(Pos2, Vec2)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::ConnectionExt as _;
+    let (connection, screen_num) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(screen_num)?.root;
+    let reply = connection
+        .randr_get_monitors(root, true)
+        .ok()?
+        .reply()
+        .ok()?;
+    let ppp = ppp.max(0.1) as f64;
+    let logical = |monitor: &x11rb::protocol::randr::MonitorInfo| {
+        (
+            Pos2::new(
+                (monitor.x as f64 / ppp) as f32,
+                (monitor.y as f64 / ppp) as f32,
+            ),
+            Vec2::new(
+                (monitor.width as f64 / ppp) as f32,
+                (monitor.height as f64 / ppp) as f32,
+            ),
+        )
+    };
+    let mut primary = None;
+    let mut first = None;
+    for monitor in &reply.monitors {
+        let left = monitor.x as f64;
+        let top = monitor.y as f64;
+        let right = left + monitor.width as f64;
+        let bottom = top + monitor.height as f64;
+        if x >= left && x < right && y >= top && y < bottom {
+            return Some(logical(monitor));
+        }
+        if monitor.primary {
+            primary.get_or_insert_with(|| logical(monitor));
+        }
+        first.get_or_insert_with(|| logical(monitor));
+    }
+    primary.or(first)
+}
+
 fn ui_preview_placeholder(ui: &mut Ui, theme: &Theme, height: f32) {
     Frame::NONE
         .fill(theme.surface_alt)
@@ -4462,17 +5208,21 @@ fn ui_preview_placeholder(ui: &mut Ui, theme: &Theme, height: f32) {
             ui.set_width(PREVIEW_WIDTH);
             ui.set_min_height((height - 24.0).max(120.0));
             ui.set_max_height(height);
-            ui.label(
-                RichText::new("PREVIEW")
-                    .font(theme::bold(10.0))
-                    .color(theme.faint),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Select a file, folder, image or clipboard item to preview it here.")
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("PREVIEW")
+                        .font(theme::bold(10.0))
+                        .color(theme.faint),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Select a file, folder, image or clipboard item to preview it here.",
+                    )
                     .font(egui::FontId::proportional(11.5))
                     .color(theme.muted),
-            );
+                );
+            });
         });
 }
 
@@ -4492,6 +5242,7 @@ fn ui_preview_panel(
             ui.set_width(PREVIEW_WIDTH);
             ui.set_min_height((height - 24.0).max(120.0));
             ui.set_max_height(height);
+            ui.vertical(|ui| {
             ui.label(
                 RichText::new("PREVIEW")
                     .font(theme::bold(10.0))
@@ -4600,7 +5351,14 @@ fn ui_preview_panel(
                         );
                     }
                 });
+            });
         });
+}
+
+/// Empty queries collapse to the small search-only window, unless pinned
+/// favorites should be visible underneath the search field.
+fn use_compact_window(query: &str, has_favorites: bool) -> bool {
+    query.trim().is_empty() && !has_favorites
 }
 
 /// Whether the main window should be created without a taskbar button so the
@@ -4743,7 +5501,16 @@ fn key_token(key: egui::Key) -> Option<&'static str> {
 }
 
 /// Turn a recorded egui key press into Kestrel's `Ctrl+Shift+K` spelling.
+#[cfg(test)]
 fn format_recorded_hotkey(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
+    format_recorded_hotkey_with_super(key, modifiers, false)
+}
+
+fn format_recorded_hotkey_with_super(
+    key: egui::Key,
+    modifiers: &egui::Modifiers,
+    super_pressed: bool,
+) -> Option<String> {
     let name = key_token(key)?;
     let mut parts = Vec::new();
     if cfg!(target_os = "macos") {
@@ -4753,8 +5520,13 @@ fn format_recorded_hotkey(key: egui::Key, modifiers: &egui::Modifiers) -> Option
         if modifiers.ctrl {
             parts.push("Ctrl".to_string());
         }
-    } else if modifiers.ctrl || modifiers.command {
-        parts.push("Ctrl".to_string());
+    } else {
+        if modifiers.ctrl || modifiers.command {
+            parts.push("Ctrl".to_string());
+        }
+        if super_pressed {
+            parts.push("Super".to_string());
+        }
     }
     if modifiers.alt {
         parts.push("Alt".to_string());
@@ -4767,6 +5539,83 @@ fn format_recorded_hotkey(key: egui::Key, modifiers: &egui::Modifiers) -> Option
     }
     parts.push(name.to_string());
     Some(parts.join("+"))
+}
+
+fn hotkey_guard_text(key: egui::Key) -> Option<String> {
+    if key == egui::Key::Space {
+        return Some(" ".into());
+    }
+    let token = key_token(key)?;
+    if token.chars().count() == 1 {
+        return Some(token.to_ascii_lowercase());
+    }
+    let text = match token {
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Backquote" => "`",
+        "Backslash" => "\\",
+        "Minus" => "-",
+        "Equal" => "=",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        _ => return None,
+    };
+    Some(text.to_string())
+}
+
+fn hotkey_spec_main_key(spec: &str) -> Option<egui::Key> {
+    let token = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .last()?;
+    let lower = token.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "space" | "spacebar" => "Space",
+        "enter" | "return" => "Enter",
+        "esc" | "escape" => "Escape",
+        "tab" => "Tab",
+        "backspace" => "Backspace",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "home" => "Home",
+        "end" => "End",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "backtick" | "backquote" | "grave" => "Backquote",
+        "comma" | "," => "Comma",
+        "period" | "." => "Period",
+        "slash" | "/" => "Slash",
+        "semicolon" | ";" => "Semicolon",
+        "quote" | "'" => "Quote",
+        "bracketleft" | "[" => "BracketLeft",
+        "bracketright" | "]" => "BracketRight",
+        "backslash" | "\\" => "Backslash",
+        "minus" | "-" => "Minus",
+        "equal" | "=" => "Equal",
+        _ => token,
+    };
+    egui::Key::ALL.iter().copied().find(|key| {
+        key_token(*key).is_some_and(|name| name.eq_ignore_ascii_case(normalized))
+    })
+}
+
+fn hotkey_guard_from_spec(spec: &str) -> Option<HotkeyGuard> {
+    let key = hotkey_spec_main_key(spec)?;
+    let text = hotkey_guard_text(key);
+    Some(HotkeyGuard {
+        key,
+        text,
+        until: Instant::now() + Duration::from_millis(3000),
+        released_at: None,
+    })
 }
 
 fn settings_card<R>(ui: &mut Ui, theme: &Theme, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
@@ -5254,8 +6103,9 @@ fn round_icon_corners(image: &mut image::RgbaImage, radius: f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_recorded_hotkey, hide_to_tray_enabled, shortcut_from_item, toggle_should_hide,
-        tray_toggle_should_hide, AliasActionKind,
+        format_recorded_hotkey, format_recorded_hotkey_with_super, hide_to_tray_enabled,
+        hotkey_guard_from_spec, shortcut_from_item, toggle_should_hide, tray_toggle_should_hide,
+        use_compact_window, AliasActionKind,
     };
     use crate::config::ShortcutAction;
     use crate::model::{Action, ItemKind, LauncherItem};
@@ -5269,6 +6119,14 @@ mod tests {
         assert!(!toggle_should_hide(false, Some(false), None));
         assert!(!toggle_should_hide(false, Some(true), Some(true)));
         assert!(!toggle_should_hide(false, None, None));
+    }
+
+    #[test]
+    fn favorites_keep_the_full_launcher_visible_on_an_empty_query() {
+        assert!(use_compact_window("", false));
+        assert!(use_compact_window("   ", false));
+        assert!(!use_compact_window("", true));
+        assert!(!use_compact_window("notes", false));
     }
 
     #[test]
@@ -5302,6 +6160,29 @@ mod tests {
             format_recorded_hotkey(eframe::egui::Key::F9, &Modifiers::NONE).as_deref(),
             Some("F9")
         );
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                format_recorded_hotkey_with_super(
+                    eframe::egui::Key::K,
+                    &Modifiers::NONE,
+                    true
+                )
+                .as_deref(),
+                Some("Super+K")
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_guard_tracks_the_configured_main_key() {
+        let space = hotkey_guard_from_spec("Alt+Space").unwrap();
+        assert_eq!(space.key, eframe::egui::Key::Space);
+        assert_eq!(space.text.as_deref(), Some(" "));
+        let letter = hotkey_guard_from_spec("Super+K").unwrap();
+        assert_eq!(letter.key, eframe::egui::Key::K);
+        assert_eq!(letter.text.as_deref(), Some("k"));
+        let enter = hotkey_guard_from_spec("Ctrl+Enter").unwrap();
+        assert_eq!(enter.key, eframe::egui::Key::Enter);
     }
 
     #[test]

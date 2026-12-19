@@ -183,6 +183,14 @@ pub struct Config {
     pub aliases: Vec<Alias>,
     pub favorites: Vec<Favorite>,
     pub auto_paste: bool,
+    /// Logical center of the main launcher window; `None` centers on the
+    /// current monitor. Kept independent from the settings window position.
+    #[serde(default)]
+    pub launcher_center: Option<[f32; 2]>,
+    /// Logical center of the settings window; independently positionable and
+    /// centered by default.
+    #[serde(default)]
+    pub settings_center: Option<[f32; 2]>,
 }
 
 impl Default for Config {
@@ -214,6 +222,8 @@ impl Default for Config {
             aliases: Vec::new(),
             favorites: Vec::new(),
             auto_paste: false,
+            launcher_center: None,
+            settings_center: None,
         }
     }
 }
@@ -232,6 +242,13 @@ impl Config {
         }
         if self.hotkey.trim().is_empty() {
             self.hotkey = default_hotkey();
+        }
+        for center in [&mut self.launcher_center, &mut self.settings_center] {
+            if let Some(point) = center {
+                if !point[0].is_finite() || !point[1].is_finite() {
+                    *center = None;
+                }
+            }
         }
         self.clipboard_keyword = self.clipboard_keyword.trim().to_string();
         if self.clipboard_keyword.is_empty() {

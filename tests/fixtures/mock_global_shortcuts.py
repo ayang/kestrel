@@ -17,7 +17,7 @@ from gi.repository import GLib
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 REQ_PREFIX = "/org/freedesktop/portal/desktop/request"
 SESSION_PREFIX = "/org/freedesktop/portal/desktop/session"
-SHORTCUT_ID = "kestrel-show"
+SHORTCUT_ID = "kestrel-show"  # fallback when no shortcut was bound yet
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
@@ -40,6 +40,7 @@ class Portal(dbus.service.Object):
         super().__init__(bus, PORTAL_PATH)
         self.sessions = {}
         self.registered_senders = {}
+        self.last_shortcut_ids = {}
 
     @dbus.service.method(
         "org.freedesktop.host.portal.Registry",
@@ -107,8 +108,10 @@ class Portal(dbus.service.Object):
         uid = unique_id(sender)
         request_path = f"{REQ_PREFIX}/{uid}/{token}"
         out = []
+        self.last_shortcut_ids[str(session_handle)] = SHORTCUT_ID
         for shortcut in shortcuts:
             sid = str(shortcut[0])
+            self.last_shortcut_ids[str(session_handle)] = sid
             config = shortcut[1]
             description = str(config.get("description", "Shortcut"))
             trigger = str(config.get("preferred_trigger", "ALT+space"))
@@ -149,7 +152,8 @@ class Portal(dbus.service.Object):
             PORTAL_PATH, "org.freedesktop.portal.GlobalShortcuts", "Activated"
         )
         msg.append(dbus.ObjectPath(str(session_handle)), signature="o")
-        msg.append(dbus.String(SHORTCUT_ID), signature="s")
+        shortcut_id = self.last_shortcut_ids.get(str(session_handle), SHORTCUT_ID)
+        msg.append(dbus.String(shortcut_id), signature="s")
         msg.append(dbus.UInt64(int(time.time() * 1000)), signature="t")
         msg.append(
             dbus.Dictionary(
@@ -159,7 +163,7 @@ class Portal(dbus.service.Object):
             signature="a{sv}",
         )
         bus.send_message(msg)
-        print("mock: Activated", session_handle, SHORTCUT_ID, flush=True)
+        print("mock: Activated", session_handle, shortcut_id, flush=True)
 
     @dbus.service.method(
         "org.freedesktop.portal.GlobalShortcuts",

@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::model::{Action, LaunchSpec};
 use crate::platform::open;
@@ -237,8 +238,372 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
     })
 }
 
-/// Resolve a freedesktop `Icon=` value to a PNG file. SVGs are skipped because
-/// the renderer decodes PNG/JPEG directly.
+#[derive(Clone, Debug)]
+struct IconCandidate {
+    path: PathBuf,
+    theme_rank: usize,
+    root_rank: usize,
+    png: bool,
+    symbolic: bool,
+    size: u32,
+}
+
+struct IconIndex {
+    by_name: HashMap<String, Vec<IconCandidate>>,
+}
+
+impl IconIndex {
+    fn build(theme_roots: &[PathBuf], preferred: &[String], pixmap_roots: &[PathBuf]) -> Self {
+        let mut theme_paths: HashMap<String, Vec<(PathBuf, usize)>> = HashMap::new();
+        for (root_rank, root) in theme_roots.iter().enumerate() {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_lowercase) else {
+                    continue;
+                };
+                theme_paths
+                    .entry(name)
+                    .or_default()
+                    .push((entry.path(), root_rank));
+            }
+        }
+
+        let mut ordered: Vec<String> = Vec::new();
+        let push_theme = |name: &str, ordered: &mut Vec<String>| {
+            let name = name.to_lowercase();
+            if theme_paths.contains_key(&name) && !ordered.contains(&name) {
+                ordered.push(name);
+            }
+        };
+        for name in preferred {
+            push_theme(name, &mut ordered);
+        }
+        push_theme("hicolor", &mut ordered);
+        let mut remaining: BTreeSet<String> = theme_paths.keys().cloned().collect();
+        for name in &ordered {
+            remaining.remove(name);
+        }
+        ordered.extend(remaining);
+
+        let mut by_name: HashMap<String, Vec<IconCandidate>> = HashMap::new();
+        for (theme_rank, name) in ordered.iter().enumerate() {
+            let Some(paths) = theme_paths.get(name) else {
+                continue;
+            };
+            for (path, root_rank) in paths {
+                collect_theme_icons(
+                    path,
+                    theme_rank,
+                    *root_rank,
+                    &mut by_name,
+                    0,
+                );
+            }
+        }
+        for (root_rank, root) in pixmap_roots.iter().enumerate() {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    add_icon_candidate(
+                        &path,
+                        ordered.len(),
+                        root_rank,
+                        &mut by_name,
+                    );
+                }
+            }
+        }
+        // Some packages drop a loose icon next to the theme directories
+        // (for example /usr/share/icons/nvtop.svg).
+        for (root_rank, root) in theme_roots.iter().enumerate() {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    add_icon_candidate(&path, ordered.len(), root_rank, &mut by_name);
+                }
+            }
+        }
+        for candidates in by_name.values_mut() {
+            candidates.sort_by_key(|candidate| {
+                (
+                    // Prefer any real PNG/JPEG over SVG so a themed PNG does
+                    // not force a conversion just because of theme order.
+                    !candidate.png,
+                    candidate.theme_rank,
+                    candidate.root_rank,
+                    candidate.symbolic,
+                    icon_size_rank(candidate.size),
+                )
+            });
+        }
+        Self { by_name }
+    }
+
+    fn lookup(&self, name: &str) -> Option<PathBuf> {
+        let name = strip_icon_extension(name).to_lowercase();
+        let candidates = self.by_name.get(&name)?;
+        for candidate in candidates {
+            let is_svg = candidate
+                .path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+            if !is_svg {
+                return Some(candidate.path.clone());
+            }
+            if let Some(png) = rasterize_svg_icon(&candidate.path) {
+                return Some(png);
+            }
+        }
+        None
+    }
+}
+
+fn icon_size_rank(size: u32) -> u8 {
+    match size {
+        128 => 0,
+        256 => 1,
+        96 => 2,
+        64 => 3,
+        512 => 4,
+        48 => 5,
+        32 => 6,
+        24 => 7,
+        22 => 8,
+        16 => 9,
+        0 => 10,
+        value if value >= 128 => 11,
+        _ => 12,
+    }
+}
+
+fn collect_theme_icons(
+    theme_root: &Path,
+    theme_rank: usize,
+    root_rank: usize,
+    by_name: &mut HashMap<String, Vec<IconCandidate>>,
+    _depth: usize,
+) {
+    // Application icons may live under apps/, devices/, status/ or other
+    // categories depending on the theme; index the whole theme directory.
+    collect_all_icons(theme_root, theme_rank, root_rank, by_name, 0);
+}
+
+fn collect_all_icons(
+    dir: &Path,
+    theme_rank: usize,
+    root_rank: usize,
+    by_name: &mut HashMap<String, Vec<IconCandidate>>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_icons(&path, theme_rank, root_rank, by_name, depth + 1);
+        } else if path.is_file() {
+            add_icon_candidate(&path, theme_rank, root_rank, by_name);
+        }
+    }
+}
+
+fn add_icon_candidate(
+    path: &Path,
+    theme_rank: usize,
+    root_rank: usize,
+    by_name: &mut HashMap<String, Vec<IconCandidate>>,
+) {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let png = matches!(extension.as_str(), "png" | "jpg" | "jpeg");
+    if !png && extension != "svg" {
+        return;
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return;
+    };
+    let stem_lower = stem.to_lowercase();
+    let symbolic = stem_lower.ends_with("-symbolic")
+        || path
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy().eq_ignore_ascii_case("symbolic"));
+    let size = icon_size_from_path(path);
+    let candidate = IconCandidate {
+        path: path.to_path_buf(),
+        theme_rank,
+        root_rank,
+        png,
+        symbolic,
+        size,
+    };
+    let insert = |name: String, by_name: &mut HashMap<String, Vec<IconCandidate>>| {
+        by_name
+            .entry(name)
+            .or_default()
+            .push(candidate.clone());
+    };
+    insert(stem_lower.clone(), by_name);
+    if let Some(base) = stem_lower.strip_suffix("-symbolic") {
+        if !base.is_empty() {
+            insert(base.to_string(), by_name);
+        }
+    }
+}
+
+fn icon_size_from_path(path: &Path) -> u32 {
+    for component in path.components().rev() {
+        let text = component.as_os_str().to_string_lossy();
+        let lower = text.to_ascii_lowercase();
+        if lower == "scalable" {
+            return 256;
+        }
+        if let Some((width, height_and_scale)) = lower.split_once('x') {
+            if let Ok(width) = width.parse::<u32>() {
+                let scale = if height_and_scale.contains("@2") {
+                    2
+                } else if height_and_scale.contains("@3") {
+                    3
+                } else {
+                    1
+                };
+                return width.saturating_mul(scale);
+            }
+        }
+    }
+    0
+}
+
+fn strip_icon_extension(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for extension in [".png", ".svg", ".jpg", ".jpeg", ".xpm"] {
+        if lower.ends_with(extension) {
+            return &name[..name.len() - extension.len()];
+        }
+    }
+    name
+}
+
+fn icon_data_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(data_home));
+    } else {
+        roots.push(crate::platform::paths::home_dir().join(".local/share"));
+    }
+    let data_dirs =
+        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    for dir in data_dirs.split(':').filter(|dir| !dir.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
+    roots.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+    roots.push(crate::platform::paths::home_dir().join(".local/share/flatpak/exports/share"));
+    roots.push(PathBuf::from("/var/lib/snapd/desktop"));
+    roots
+}
+
+fn preferred_icon_themes() -> Vec<String> {
+    let mut themes = Vec::new();
+    let mut push = |theme: &str| {
+        let theme = theme.trim().trim_matches('"').trim_matches('\'').trim();
+        if !theme.is_empty() && !themes.iter().any(|item: &String| item.eq_ignore_ascii_case(theme)) {
+            themes.push(theme.to_string());
+        }
+    };
+    if let Ok(gtk_theme) = std::env::var("GTK_THEME") {
+        push(gtk_theme.split(':').next().unwrap_or(""));
+    }
+    let home = crate::platform::paths::home_dir();
+    for config in [
+        home.join(".config/gtk-4.0/settings.ini"),
+        home.join(".config/gtk-3.0/settings.ini"),
+        home.join(".config/gtk-2.0/gtkrc"),
+    ] {
+        if let Ok(text) = fs::read_to_string(&config) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some((key, value)) = line.split_once('=') {
+                    if key.trim() == "gtk-icon-theme-name" {
+                        push(value);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(home.join(".config/kdeglobals")) {
+        let mut in_icons = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_icons = line.eq_ignore_ascii_case("[Icons]");
+            } else if in_icons {
+                if let Some((key, value)) = line.split_once('=') {
+                    if key.trim() == "Theme" {
+                        push(value);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(desktop) = std::env::var("XDG_CURRENT_DESKTOP") {
+        let desktop = desktop.to_lowercase();
+        if desktop.contains("kde") {
+            push("breeze");
+        }
+        if desktop.contains("ubuntu") {
+            push("Yaru");
+        }
+        if desktop.contains("gnome") {
+            push("Adwaita");
+            push("Yaru");
+        }
+    }
+    themes
+}
+
+fn icon_index() -> Arc<IconIndex> {
+    static CACHE: OnceLock<Mutex<Option<(String, Arc<IconIndex>)>>> = OnceLock::new();
+    let themes = preferred_icon_themes();
+    let data_roots = icon_data_roots();
+    let mut theme_roots = vec![crate::platform::paths::home_dir().join(".icons")];
+    let mut pixmap_roots = Vec::new();
+    for root in &data_roots {
+        theme_roots.push(root.join("icons"));
+        pixmap_roots.push(root.join("pixmaps"));
+    }
+    let key = format!("{themes:?}|{theme_roots:?}");
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_key, index)) = guard.as_ref() {
+        if cached_key == &key {
+            return index.clone();
+        }
+    }
+    let index = Arc::new(IconIndex::build(&theme_roots, &themes, &pixmap_roots));
+    *guard = Some((key, index.clone()));
+    index
+}
+
+/// Resolve a freedesktop `Icon=` value to an image file. PNG/JPEG files are
+/// returned directly; SVG icons are rasterized into the app icon cache.
 fn resolve_icon_file(icon: &str) -> Option<PathBuf> {
     let icon = icon.trim();
     if icon.is_empty() {
@@ -246,48 +611,123 @@ fn resolve_icon_file(icon: &str) -> Option<PathBuf> {
     }
     let direct = Path::new(icon);
     if direct.is_absolute() {
+        if !direct.is_file() {
+            return None;
+        }
         let extension = direct
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        return (matches!(extension.as_str(), "png" | "jpg" | "jpeg") && direct.is_file())
+        if extension == "svg" {
+            return rasterize_svg_icon(direct);
+        }
+        return matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "xpm")
             .then(|| direct.to_path_buf());
     }
-    let mut icon_roots: Vec<PathBuf> = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        icon_roots.push(PathBuf::from(data_home));
-    } else {
-        icon_roots.push(crate::platform::paths::home_dir().join(".local/share"));
+    if icon.contains('/') {
+        return None;
     }
-    let data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for dir in data_dirs.split(':').filter(|dir| !dir.is_empty()) {
-        icon_roots.push(PathBuf::from(dir));
-    }
-    icon_roots.push(PathBuf::from("/var/lib/flatpak/exports/share"));
-    icon_roots.push(crate::platform::paths::home_dir().join(".local/share/flatpak/exports/share"));
-    icon_roots.push(PathBuf::from("/var/lib/snapd/desktop"));
-    let mut seen = HashSet::new();
-    icon_roots.retain(|root| seen.insert(root.clone()));
-    let sizes = ["64x64", "48x48", "128x128", "256x256", "32x32", "512x512"];
-    for root in &icon_roots {
-        for size in sizes {
-            let candidate = root
-                .join("icons/hicolor")
-                .join(size)
-                .join("apps")
-                .join(format!("{icon}.png"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            let candidate = root.join("pixmaps").join(format!("{icon}.png"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    icon_index().lookup(icon)
+}
+
+fn rasterize_svg_icon(svg: &Path) -> Option<PathBuf> {
+    let metadata = fs::metadata(svg).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&svg.to_string_lossy().to_string(), &mut hasher);
+    std::hash::Hash::hash(&metadata.len(), &mut hasher);
+    if let Ok(modified) = metadata.modified() {
+        if let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH) {
+            std::hash::Hash::hash(&duration.as_nanos(), &mut hasher);
         }
     }
+    let cache_path = crate::platform::paths::cache_dir()
+        .join("app-icons")
+        .join(format!(
+            "linux-svg-{:016x}.png",
+            std::hash::Hasher::finish(&hasher)
+        ));
+    if cache_path.is_file() {
+        return image::open(&cache_path).ok().map(|_| cache_path);
+    }
+    let parent = cache_path.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    let _ = fs::remove_file(&cache_path);
+    let svg_os = svg.as_os_str();
+    let out_os = cache_path.as_os_str();
+    let rsvg = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin/rsvg-convert"));
+    let mut rsvg_commands: Vec<PathBuf> = Vec::new();
+    if let Some(path) = rsvg {
+        rsvg_commands.push(path);
+    }
+    rsvg_commands.push(PathBuf::from("rsvg-convert"));
+    for command in rsvg_commands {
+        let status = std::process::Command::new(&command)
+            .args(["-w", "128", "-h", "128", "-o"])
+            .arg(out_os)
+            .arg(svg_os)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if valid_icon_png(&cache_path, status.ok().is_some_and(|status| status.success())) {
+            return Some(cache_path);
+        }
+    }
+    let attempts: Vec<(&str, Vec<std::ffi::OsString>)> = vec![
+        (
+            "magick",
+            vec![
+                "-background".into(),
+                "none".into(),
+                svg_os.into(),
+                "-resize".into(),
+                "128x128".into(),
+                out_os.into(),
+            ],
+        ),
+        (
+            "convert",
+            vec![
+                "-background".into(),
+                "none".into(),
+                svg_os.into(),
+                "-resize".into(),
+                "128x128".into(),
+                out_os.into(),
+            ],
+        ),
+        (
+            "inkscape",
+            vec![
+                "--export-type=png".into(),
+                format!("--export-filename={}", cache_path.display()).into(),
+                "--export-width=128".into(),
+                svg_os.into(),
+            ],
+        ),
+    ];
+    for (command, args) in attempts {
+        let status = std::process::Command::new(command)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if valid_icon_png(&cache_path, status.ok().is_some_and(|status| status.success())) {
+            return Some(cache_path);
+        }
+    }
+    let _ = fs::remove_file(&cache_path);
     None
+}
+
+fn valid_icon_png(path: &Path, status_ok: bool) -> bool {
+    if !status_ok || !path.is_file() {
+        return false;
+    }
+    image::open(path).is_ok()
 }
 
 fn wrap_in_terminal(program: &str, args: &[String]) -> Option<LaunchSpec> {
@@ -991,6 +1431,15 @@ mod tests {
         assert_eq!(spec.program, "example");
         assert_eq!(spec.args, vec!["--open"]);
         assert!(entry.search_lower.contains("demo"));
+    }
+
+    #[test]
+    fn icon_size_parsing_handles_scaled_directories() {
+        assert_eq!(icon_size_from_path(Path::new("/icons/Yaru/256x256/apps/a.png")), 256);
+        assert_eq!(icon_size_from_path(Path::new("/icons/Yaru/128x128@2/apps/a.png")), 256);
+        assert_eq!(icon_size_from_path(Path::new("/icons/Yaru/16x16@2x/apps/a.png")), 32);
+        assert_eq!(icon_size_from_path(Path::new("/icons/hicolor/scalable/apps/a.svg")), 256);
+        assert_eq!(strip_icon_extension("org.gnome.Terminal.svg"), "org.gnome.Terminal");
     }
 
     #[test]

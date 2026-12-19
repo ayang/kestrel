@@ -71,6 +71,33 @@ mod windows_console {
     }
 }
 
+/// Run the window under XWayland when both Wayland and an X server are
+/// available. winit's Wayland backend cannot unmap or reliably re-show an
+/// existing root window, whereas XWayland windows keep normal X11
+/// hide/show/focus semantics. Wayland portals (GlobalShortcuts, tray) are
+/// still used for the session-level integrations.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn prefer_xwayland_for_window() {
+    let native_wayland = std::env::var("KESTREL_NATIVE_WAYLAND")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    let has_x11 = std::env::var_os("DISPLAY")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    if native_wayland || !has_wayland || !has_x11 {
+        return;
+    }
+    if x11rb::connect(None).is_err() {
+        return;
+    }
+    std::env::set_var("KESTREL_WAYLAND_SESSION", "1");
+    std::env::set_var("KESTREL_XWAYLAND_WINDOW", "1");
+    std::env::remove_var("WAYLAND_DISPLAY");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(all(windows, not(debug_assertions)))]
@@ -93,6 +120,9 @@ fn main() {
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
+    prefer_xwayland_for_window();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     if kestrel::platform::hotkey::wayland_session_active() {
         if let Err(error) = kestrel::platform::portal_identity::ensure_portal_desktop_entry() {
             eprintln!("kestrel: could not prepare the Wayland portal desktop entry: {error}");
@@ -111,8 +141,12 @@ fn main() {
     };
     let tray_platform = cfg!(any(windows, all(unix, not(target_os = "macos"))));
     let config = kestrel::config::Config::load();
-    let hide_taskbar =
-        kestrel::app::hide_to_tray_enabled(config.hide_to_tray, tray_platform, wayland_session);
+    let xwayland_window = std::env::var_os("KESTREL_XWAYLAND_WINDOW").is_some();
+    let hide_taskbar = kestrel::app::hide_to_tray_enabled(
+        config.hide_to_tray,
+        tray_platform,
+        wayland_session && !xwayland_window,
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kestrel")

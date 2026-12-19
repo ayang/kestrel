@@ -184,10 +184,26 @@ impl FileIndex {
             return Vec::new();
         }
         let query = query_lower.trim();
+        let mut scratch = fuzzy::Scratch::default();
         let mut matches: Vec<(f32, &FileEntry)> = Vec::new();
         for entry in &self.entries {
-            let name_score = fuzzy::score_terms(query, &entry.name_lower);
-            let rel_score = fuzzy::score_terms(query, &entry.rel_lower);
+            // Reject non-matches with a cheap subsequence scan before running
+            // the dynamic program; most indexed files fail here immediately.
+            let name_candidate = fuzzy::could_match_terms(query, &entry.name_lower);
+            let rel_candidate = fuzzy::could_match_terms(query, &entry.rel_lower);
+            if !name_candidate && !rel_candidate {
+                continue;
+            }
+            let name_score = if name_candidate {
+                scratch.score_terms(query, &entry.name_lower)
+            } else {
+                None
+            };
+            let rel_score = if rel_candidate {
+                scratch.score_terms(query, &entry.rel_lower)
+            } else {
+                None
+            };
             let score = match (name_score, rel_score) {
                 (Some(name), Some(rel)) => (name + 1.5).max(rel * 0.75),
                 (Some(name), None) => name + 1.5,
@@ -196,13 +212,22 @@ impl FileIndex {
             };
             matches.push((score + if entry.is_dir { 0.1 } else { 0.0 }, entry));
         }
-        matches.sort_by(|(score_a, entry_a), (score_b, entry_b)| {
+        fn compare(
+            (score_a, entry_a): &(f32, &FileEntry),
+            (score_b, entry_b): &(f32, &FileEntry),
+        ) -> std::cmp::Ordering {
             score_b
                 .partial_cmp(score_a)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| entry_a.path.cmp(&entry_b.path))
-        });
-        matches.truncate(limit);
+        }
+        if matches.len() > limit {
+            // Only rank the best `limit` rows; a full sort of every matching
+            // path dominated typing latency on large indexes.
+            matches.select_nth_unstable_by(limit, compare);
+            matches.truncate(limit);
+        }
+        matches.sort_by(compare);
         matches
     }
 }

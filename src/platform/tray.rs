@@ -13,7 +13,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, Tray};
 
 type ToggleCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
-type SettingsCallback = Arc<dyn Fn() + Send + Sync>;
+type SettingsCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 type QuitCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Taskbar-tab visibility is controlled by the window's skip-taskbar attribute
@@ -84,8 +84,12 @@ impl Tray for KestrelTray {
         "Kestrel".into()
     }
 
+    /// Leave the themed icon name empty: Kestrel ships no system-wide icon
+    /// theme entry on most Linux installs, so hosts that prefer `IconName`
+    /// would show a missing-icon placeholder (often three dots) instead of
+    /// our ARGB pixmaps.
     fn icon_name(&self) -> String {
-        crate::APP_ID.into()
+        String::new()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -122,7 +126,10 @@ impl Tray for KestrelTray {
             .into(),
             StandardItem {
                 label: "Settings…".into(),
-                activate: Box::new(|tray: &mut KestrelTray| (tray.settings)()),
+                activate: Box::new(|tray: &mut KestrelTray| {
+                    let token = event_activation_token();
+                    (tray.settings)(token);
+                }),
                 ..Default::default()
             }
             .into(),
@@ -186,13 +193,24 @@ mod tests {
                 toggles.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let settings: SettingsCallback = Arc::new(move || {
+        let settings: SettingsCallback = Arc::new(move |_token| {
             settings.fetch_add(1, Ordering::SeqCst);
         });
         let quit: QuitCallback = Arc::new(move || {
             quits.fetch_add(1, Ordering::SeqCst);
         });
         KestrelTray::new(toggle, settings, quit)
+    }
+
+    #[test]
+    fn tray_uses_pixmaps_without_a_missing_theme_icon_name() {
+        let tray = test_tray(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        assert!(tray.icon_name().is_empty());
+        assert!(!tray.icon_pixmap().is_empty());
     }
 
     #[test]

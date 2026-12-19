@@ -16,6 +16,7 @@ use wayland_client::{
     protocol::{wl_registry::WlRegistry, wl_surface::WlSurface},
     Connection, Dispatch, Proxy, QueueHandle,
 };
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 struct ActivationState;
@@ -41,6 +42,52 @@ impl Dispatch<XdgActivationV1, ()> for ActivationState {
         _connection: &Connection,
         _queue_handle: &QueueHandle<Self>,
     ) {
+    }
+}
+
+struct TokenState {
+    token: Option<String>,
+}
+
+impl Dispatch<WlRegistry, GlobalListContents> for TokenState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlRegistry,
+        _event: <WlRegistry as Proxy>::Event,
+        _data: &GlobalListContents,
+        _connection: &Connection,
+        _queue_handle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for TokenState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgActivationV1,
+        _event: <XdgActivationV1 as Proxy>::Event,
+        _data: &(),
+        _connection: &Connection,
+        _queue_handle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ()> for TokenState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgActivationTokenV1,
+        event: <XdgActivationTokenV1 as Proxy>::Event,
+        _data: &(),
+        _connection: &Connection,
+        _queue_handle: &QueueHandle<Self>,
+    ) {
+        if let wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::Event::Done {
+            token,
+        } = event
+        {
+            state.token = Some(token);
+        }
     }
 }
 
@@ -71,6 +118,47 @@ fn activate_surface(display: *mut c_void, surface: *mut c_void, token: &str) -> 
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+/// Request a fresh activation token while the window still has focus. The
+/// token is later used as a fallback when a show request arrives without a
+/// host-provided token (for example `kestrel --show`).
+pub fn request_activation_token(display: *mut c_void, surface: *mut c_void) -> Result<String, String> {
+    unsafe {
+        let backend = wayland_backend::sys::client::Backend::from_foreign_display(display.cast());
+        let connection = Connection::from_backend(backend);
+        let (globals, mut queue) = registry_queue_init::<TokenState>(&connection)
+            .map_err(|error| error.to_string())?;
+        let queue_handle = queue.handle();
+        let activation: XdgActivationV1 = globals
+            .bind(&queue_handle, 1..=1, ())
+            .map_err(|error| error.to_string())?;
+        let id = ObjectId::from_ptr(WlSurface::interface(), surface.cast())
+            .map_err(|error| error.to_string())?;
+        let surface_proxy =
+            WlSurface::from_id(&connection, id).map_err(|error| error.to_string())?;
+        let token_object = activation.get_activation_token(&queue_handle, ());
+        token_object.set_surface(&surface_proxy);
+        token_object.commit();
+        let mut state = TokenState { token: None };
+        for _ in 0..20 {
+            queue
+                .roundtrip(&mut state)
+                .map_err(|error| error.to_string())?;
+            if let Some(token) = state.token.take() {
+                token_object.destroy();
+                activation.destroy();
+                if token.trim().is_empty() {
+                    return Err("compositor returned an empty activation token".into());
+                }
+                return Ok(token);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        token_object.destroy();
+        activation.destroy();
+        Err("timed out waiting for a Wayland activation token".into())
+    }
 }
 
 /// Apply a GlobalShortcuts activation token to the current Wayland surface.

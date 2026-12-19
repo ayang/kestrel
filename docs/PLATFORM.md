@@ -33,7 +33,7 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 主题/强调色/透明度 | ✅ | ✅ | ✅ | 透明需要合成器；不透明时不影响可读性。 |
 | CJK 界面字体 | ✅ | 🟡 | 🟡 | 自动查找系统字体；找不到时回退到 egui 默认拉丁字体（中文可能缺字）。 |
 | 真实应用图标 | 🟡 | 🟡 | ✅ | Linux 查找 freedesktop 图标主题里的 PNG，SVG 不解析；Windows 通过 `SHGetFileInfoW` + GDI 从 `.lnk/.exe/.url` 提取各自图标为 32×32 PNG，缓存到 `cache/app-icons/`，首次并行提取并在后续启动复用；macOS 从 `Info.plist` 的 `CFBundleIconFile`（或 Resources 下第一个 `.icns`）读取，提取 ICNS 内最大 PNG（`ic07`–`ic14`）缓存为 PNG，旧格式回退到 `sips` 转换；代码路径未在 macOS 主机实测。 |
-| 任务栏图标 / 系统托盘 / 最小化唤起 | 🟡 | 🟡 | ✅ | 默认 `hide_to_tray=true`：Windows 在启动后把主窗口标记为工具窗口（`WS_EX_TOOLWINDOW`，移除 `WS_EX_APPWINDOW`）并在隐藏时通过 `ITaskbarList`/`ShowWindow` 刷新任务栏，闲置时窗口最小化隐藏且**不占任务栏**，只保留通知区域图标；热键/托盘/`kestrel --show` 恢复窗口，同一会话内保持无任务栏状态。Windows 使用原生 Win32 `Shell_NotifyIconW` 通知区域图标（左键切换、右键菜单切换/退出、Explorer 重启后自动恢复；已真机验证）。Linux X11 在启动时通过 skip-taskbar 属性避免任务栏按钮，并启动 StatusNotifierItem 托盘图标（GNOME 需要 AppIndicator/KStatusNotifierItem 扩展）。Wayland 保持最小化到任务栏以配合 activation token 恢复；macOS 暂不提供状态栏图标，回退为最小化到 Dock。设置 › General › Window 的 `Hide window to tray` 可关闭（重启生效），恢复为最小化到任务栏。`Esc` 或再次按热键隐藏窗口，点击任务栏（关闭该选项时）、托盘或热键可恢复启动器。 |
+| 任务栏图标 / 系统托盘 / 最小化唤起 | 🟡 | 🟡 | ✅ | 默认 `hide_to_tray=true`：Windows 在启动后把主窗口标记为工具窗口（`WS_EX_TOOLWINDOW`，移除 `WS_EX_APPWINDOW`）并在隐藏时通过 `ITaskbarList`/`ShowWindow` 刷新任务栏，闲置时窗口最小化隐藏且**不占任务栏**，只保留通知区域图标；热键/托盘/`kestrel --show` 恢复窗口，同一会话内保持无任务栏状态。Windows 使用原生 Win32 `Shell_NotifyIconW` 通知区域图标（左键切换、右键菜单切换/退出、Explorer 重启后自动恢复；已真机验证）。Linux X11 在启动时通过 skip-taskbar 属性避免任务栏按钮，并启动 StatusNotifierItem 托盘图标（GNOME 需要 AppIndicator/KStatusNotifierItem 扩展）。Wayland 下隐藏时把窗口缩为透明、点击穿透的小表面并保持映射，避免调用 winit 无法可靠解除的最小化；托盘、热键、设置菜单和 IPC 通过 activation token 请求聚焦/置前，窗口本身通过恢复尺寸总能重新出现；macOS 暂不提供状态栏图标，回退为最小化到 Dock。设置 › General › Window 的 `Hide window to tray` 可关闭（重启生效），恢复为最小化到任务栏。`Esc` 或再次按热键隐藏窗口，点击任务栏（关闭该选项时）、托盘或热键可恢复启动器。 |
 
 ## 当前未实现的扩展能力
 
@@ -85,9 +85,11 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 
 ### Wayland 限制
 
+- Linux 桌面同时提供 Wayland 和 XWayland 时（GNOME/KDE 默认），Kestrel 默认把窗口运行在 XWayland 上（保留 Wayland portal 热键/托盘等会话集成），因为 winit 的 Wayland 窗口无法可靠地 unmap/重新显示同一根窗口，而 XWayland 的隐藏、最小化、定位和 `_NET_ACTIVE_WINDOW` 聚焦路径稳定。设置 `KESTREL_NATIVE_WAYLAND=1` 可强制使用原生 Wayland 窗口后端。
+
 - Wayland 会话（检测 `WAYLAND_DISPLAY` 或 `XDG_SESSION_TYPE=wayland`）通过 XDG Desktop Portal 的 `org.freedesktop.portal.GlobalShortcuts` 注册快捷键。桌面会显示确认或改键界面，最终组合键可能由桌面决定；没有实现该 portal 的合成器/桌面会收到错误提示，此时请把系统快捷键绑定到 `kestrel --show`。
 - xdg-desktop-portal 1.20+ 要求 host app 通过 `org.freedesktop.host.portal.Registry.Register` 声明 reverse-DNS app id，并要求 `GDesktopAppInfo` 能找到 `<app-id>.desktop`。Kestrel 使用 `dev.kestrel.Kestrel`；若系统目录中没有该条目，会在 `$XDG_DATA_HOME/applications/dev.kestrel.Kestrel.desktop`（默认 `~/.local/share/applications/`）写入一个 `NoDisplay=true` 的隐藏条目，并把自绘图标写到 `$XDG_DATA_HOME/icons/hicolor/256x256/apps/dev.kestrel.Kestrel.png`。条目带 `X-Kestrel-Portal-Alias=true` 标记，Kestrel 只会更新/删除自己写入的条目；如果 `$XDG_DATA_HOME` 不可写，会提示无法准备桌面条目。删除这个隐藏条目会导致 portal 注册再次失败，错误为 `An app id is required` 或 `App info not found`。
-- portal 的 `Activated` 信号到达时，Kestrel 会把其 `activation_token` 应用到现有 `wl_surface`（`platform/wayland_activation.rs`，通过 `xdg_activation_v1`）；合成器可用它把被最小化的窗口恢复到前台并授予键盘焦点。没有 activation token 的唤起（例如通过 IPC 的 `kestrel --show`）只能发送用户注意请求，部分合成器仍可能拒绝从最小化状态恢复。
+- portal 的 `Activated` 信号、托盘/菜单事件会携带 `activation_token`，Kestrel 在启动器完成尺寸恢复后的下一帧把它应用到现有 `wl_surface`（`platform/wayland_activation.rs`，通过 `xdg_activation_v1`），避免与 resize 请求竞争；合成器可用它把窗口带到前台并授予键盘焦点。没有 token 的唤起（例如 IPC 的 `kestrel --show`）会发送用户注意请求作为兜底。原生 Wayland 下隐藏窗口始终保持映射，因为 winit 无法对同一根窗口重新解除最小化；若合成器拒绝 activation token，窗口可能只出现但不置前，需要点任务栏/Dock 或 Alt+Tab。
 - 启动器和设置窗口的“任务栏”按钮由桌面面板/停靠栏决定。Kestrel 通过 StatusNotifierItem 提供 Linux 托盘图标（点击/菜单切换，菜单可退出）；GNOME Shell 默认不显示 StatusNotifierItem，需要安装并启用 AppIndicator/KStatusNotifierItem 扩展，否则托盘图标不可见，应用仍可通过热键、任务栏或 `kestrel --show` 使用。
 - 原生 Wayland 没有通用的“始终置顶”协议：热键/托盘唤起会通过 activation token 请求激活和聚焦，并在支持的平台上发送 `WindowLevel(AlwaysOnTop)`；但 GNOME Wayland 无法保证窗口在被其他窗口点击后仍保持在最上层。需要持久置顶时应使用 X11/XWayland/Windows/macOS。
 - 透明窗口依赖合成器；没有合成器时建议把设置里的透明度设为 1.00。
@@ -114,7 +116,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 - 应用扫描来源：`%ProgramData%\Microsoft\Windows\Start Menu\Programs`、`%APPDATA%\Microsoft\Windows\Start Menu\Programs`、用户固定任务栏、`%LOCALAPPDATA%\Microsoft\WindowsApps`，以及用户/公共/OneDrive 桌面（深度 2）。每个 `.lnk`/`.url`/`.exe` 条目都识别为应用，失败或重复项按名称去重。
 - 应用通过 `Action::Launch` 启动：`.lnk`/`.url` 使用 ShellExecute（`open` crate），`.exe` 直接启动并以其所在目录为工作目录；不再走普通文件的 `OpenPath` 分支。
 - 应用图标通过 `SHGetFileInfoW` + `GetIconInfo` + `GetDIBits` 提取为 32×32 RGBA PNG，保存在 `cache/app-icons/<hash>.png`；首次扫描并行提取（COM 按调用线程初始化），之后启动直接复用缓存。没有可用图标的条目回退到统一的类型图标块。
-- 搜索结果按优先级分组排序：计算器 → 系统命令 → 应用程序 → 文件；同一组内按模糊匹配分数和使用频率排序。系统命令（锁屏、睡眠、清空回收站、重新加载、重建索引、退出）支持宽松关键词匹配（如 `trash`、`empty`、`lock s`），命中后排在应用和文件前面；精确关键词（`lock`、`sleep`、`emptytrash`、`quit` 等）仍直接返回单条命令。
+- 搜索结果按优先级分组排序：计算器 → 系统命令 → 应用程序 → 文件；同一组内按模糊匹配分数和使用频率排序。系统命令（锁屏、睡眠、清空回收站、重新加载、重建索引、退出）支持宽松关键词匹配（如 `trash`、`empty`、`lock s`），命中后排在应用和文件前面；精确关键词（`lock`、`sleep`、`emptytrash`、`quit` 等）优先展示，同时保留下方仍匹配的应用/文件；收藏命中的普通查询排在应用之前。
 - 文件索引在 Windows 上跳过 `.lnk`/`.url` 快捷方式，避免桌面和开始菜单快捷方式作为普通文件与应用程序重复出现。
 - 通过 Shell 打开 `.lnk`/`.url`/`.exe`（`open` crate）及普通文件关联。
 - 文件管理器定位使用 `explorer.exe /select,<path>`。
