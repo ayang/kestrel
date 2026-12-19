@@ -97,6 +97,8 @@ pub fn display_hotkey(spec: &str) -> String {
             "super" | "meta" | "command" | "cmd" => {
                 if cfg!(target_os = "macos") {
                     "Cmd".into()
+                } else if cfg!(windows) {
+                    "Win".into()
                 } else {
                     "Super".into()
                 }
@@ -262,7 +264,15 @@ pub fn super_key_pressed() -> bool {
     })
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+/// Windows also drops the Win key from egui's `Modifiers`, so query the
+/// asynchronous key state while recording a shortcut.
+#[cfg(windows)]
+pub fn super_key_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
+    unsafe { GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 }
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 pub fn super_key_pressed() -> bool {
     false
 }

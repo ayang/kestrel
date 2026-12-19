@@ -23,14 +23,14 @@ pub fn execute(command: SystemCommand) -> Result<(), String> {
 fn lock_screen() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        return run(
+        run(
             "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
             &["-suspend"],
-        );
+        )
     }
     #[cfg(windows)]
     {
-        return run("rundll32.exe", &["user32.dll,LockWorkStation"]);
+        run("rundll32.exe", &["user32.dll,LockWorkStation"])
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -55,11 +55,11 @@ fn lock_screen() -> Result<(), String> {
 fn sleep() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        return run("pmset", &["sleepnow"]);
+        run("pmset", &["sleepnow"])
     }
     #[cfg(windows)]
     {
-        return run("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]);
+        run("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"])
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -73,21 +73,21 @@ fn sleep() -> Result<(), String> {
 fn empty_trash() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        return run(
+        run(
             "osascript",
             &["-e", "tell application \"Finder\" to empty trash"],
-        );
+        )
     }
     #[cfg(windows)]
     {
-        return run(
+        run(
             "powershell",
             &[
                 "-NoProfile",
                 "-Command",
                 "Clear-RecycleBin -Force -ErrorAction SilentlyContinue",
             ],
-        );
+        )
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

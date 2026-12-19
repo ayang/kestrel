@@ -5,21 +5,16 @@
 //! "Show / Hide", "Settings…" and "Quit". The icon is re-added when Explorer
 //! restarts.
 
-use std::cell::Cell;
-use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
 
-use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows_sys::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
-};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -41,74 +36,14 @@ type ToggleCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 type SettingsCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 type QuitCallback = Arc<dyn Fn() + Send + Sync>;
 
-const CLSID_TASKBAR_LIST: GUID =
-    GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
-const IID_ITASKBAR_LIST: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
-
-#[allow(non_snake_case)]
-#[repr(C)]
-struct IUnknownVtbl {
-    QueryInterface:
-        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
-    Release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-#[allow(non_snake_case)]
-#[repr(C)]
-struct ITaskbarListVtbl {
-    parent: IUnknownVtbl,
-    HrInit: unsafe extern "system" fn(*mut ITaskbarList) -> HRESULT,
-    AddTab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
-    DeleteTab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
-    ActivateTab: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
-    SetActiveAlt: unsafe extern "system" fn(*mut ITaskbarList, HWND) -> HRESULT,
-}
-
-#[allow(non_snake_case)]
-#[repr(C)]
-struct ITaskbarList {
-    lpVtbl: *const ITaskbarListVtbl,
-}
-
-thread_local! {
-    static TASKBAR_LIST: Cell<*mut ITaskbarList> = const { Cell::new(null_mut()) };
-}
-
-unsafe fn taskbar_list() -> *mut ITaskbarList {
-    TASKBAR_LIST.with(|slot| {
-        let existing = slot.get();
-        if !existing.is_null() {
-            return existing;
-        }
-        // Keep COM initialized on the UI thread for the process lifetime.
-        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        let mut object: *mut c_void = null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_TASKBAR_LIST,
-            null_mut(),
-            CLSCTX_ALL,
-            &IID_ITASKBAR_LIST,
-            &mut object,
-        );
-        if hr < 0 || object.is_null() {
-            return null_mut();
-        }
-        let list = object as *mut ITaskbarList;
-        let hr = ((*(*list).lpVtbl).HrInit)(list);
-        if hr < 0 {
-            return null_mut();
-        }
-        slot.set(list);
-        list
-    })
-}
-
 unsafe extern "system" fn find_kestrel_window(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let state = &mut *(lparam as *mut (u32, HWND));
+    let state = &mut *(lparam as *mut (u32, u32, HWND));
     let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid != state.0 {
+    let thread_id = GetWindowThreadProcessId(hwnd, &mut pid);
+    // Only inspect windows owned by this thread. Calling GetWindowTextW on a
+    // window hosted by another thread (for example the tray window) sends a
+    // synchronous message and can block the UI thread if that thread is busy.
+    if pid != state.0 || thread_id != state.1 {
         return 1;
     }
     let len = GetWindowTextLengthW(hwnd);
@@ -119,21 +54,25 @@ unsafe extern "system" fn find_kestrel_window(hwnd: HWND, lparam: LPARAM) -> i32
     let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
     let title = String::from_utf16_lossy(&buffer[..copied.max(0) as usize]);
     if title == "Kestrel" {
-        state.1 = hwnd;
+        state.2 = hwnd;
         return 0;
     }
     1
 }
 
 fn own_main_window() -> HWND {
-    let mut state: (u32, HWND) = (std::process::id(), null_mut());
+    let mut state: (u32, u32, HWND) = (
+        std::process::id(),
+        unsafe { GetCurrentThreadId() },
+        null_mut(),
+    );
     unsafe {
         EnumWindows(
             Some(find_kestrel_window),
-            &mut state as *mut (u32, HWND) as LPARAM,
+            &mut state as *mut (u32, u32, HWND) as LPARAM,
         );
     }
-    state.1
+    state.2
 }
 
 /// Mark the launcher window as a tool window (no taskbar/Alt-Tab entry) or
@@ -179,7 +118,9 @@ pub fn minimize_to_tray() {
 /// Add or remove the launcher window's taskbar tab on the UI thread. Winit's
 /// startup `skip_taskbar` only calls `ITaskbarList::DeleteTab`, which Explorer
 /// can undo when the window is shown; `WS_EX_TOOLWINDOW` keeps the window out
-/// of the taskbar reliably while "Hide window to tray" is enabled.
+/// of the taskbar reliably while "Hide window to tray" is enabled. Updating
+/// the extended style avoids a synchronous cross-process COM call to Explorer
+/// on the UI thread.
 pub fn set_taskbar_tab_visible(visible: bool) -> bool {
     unsafe {
         let window = own_main_window();
@@ -187,15 +128,6 @@ pub fn set_taskbar_tab_visible(visible: bool) -> bool {
             return false;
         }
         apply_toolwindow_style(window, !visible);
-        let list = taskbar_list();
-        if !list.is_null() {
-            let vtbl = (*list).lpVtbl;
-            if visible {
-                let _ = ((*vtbl).AddTab)(list, window);
-            } else {
-                let _ = ((*vtbl).DeleteTab)(list, window);
-            }
-        }
         true
     }
 }

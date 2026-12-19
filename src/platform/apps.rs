@@ -1553,42 +1553,113 @@ fn scan_windows_applications(extra_dirs: &[String]) -> Vec<AppEntry> {
     // first occurrence by lowercase name to avoid a noisy list.
     let mut seen = HashSet::new();
     entries.retain(|entry| seen.insert(entry.name_lower.clone()));
-    // Icon extraction is independent per shortcut and touches the shell; do it
-    // in parallel after deduplication so first-run startup stays quick.
-    let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(4)
-        .clamp(2, 8);
-    if entries.len() > 1 && workers > 1 {
-        let chunk_size = entries.len().div_ceil(workers);
-        let chunks: Vec<&[AppEntry]> = entries.chunks(chunk_size).collect();
-        let icons: Vec<Vec<Option<PathBuf>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunks
-                .iter()
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|entry| resolve_windows_icon(&entry.path))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .zip(chunks.iter())
-                .map(|(handle, chunk)| handle.join().unwrap_or_else(|_| vec![None; chunk.len()]))
-                .collect()
-        });
-        for (entry, icon) in entries.iter_mut().zip(icons.into_iter().flatten()) {
-            entry.icon_path = icon;
-        }
-    } else {
-        for entry in &mut entries {
-            entry.icon_path = resolve_windows_icon(&entry.path);
+    resolve_windows_icons(&mut entries);
+    entries
+}
+
+#[cfg(windows)]
+static ICON_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct IconWorkerGuard;
+
+#[cfg(windows)]
+impl Drop for IconWorkerGuard {
+    fn drop(&mut self) {
+        ICON_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Resolve cached icons immediately and extract uncached icons in parallel on
+/// background workers with a bounded deadline. Shell icon lookup for a broken
+/// shortcut can block inside a shell extension; the scan must still finish and
+/// the process-wide worker count stays bounded.
+#[cfg(windows)]
+fn resolve_windows_icons(entries: &mut [AppEntry]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const MAX_WORKERS: usize = 8;
+    const ICON_TIMEOUT: Duration = Duration::from_secs(8);
+
+    if entries.is_empty() {
+        return;
+    }
+    let mut icons: Vec<Option<PathBuf>> = vec![None; entries.len()];
+    let mut pending: Vec<(usize, PathBuf)> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let cached = windows_icon_cache_path(&entry.path);
+        if cached.is_file() {
+            icons[index] = Some(cached);
+        } else {
+            pending.push((index, entry.path.clone()));
         }
     }
-    entries
+    if pending.is_empty() {
+        for (entry, icon) in entries.iter_mut().zip(icons) {
+            entry.icon_path = icon;
+        }
+        return;
+    }
+    let free_workers = MAX_WORKERS
+        .saturating_sub(ICON_WORKERS.load(Ordering::SeqCst))
+        .min(pending.len());
+    if free_workers > 0 {
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(4)
+            .clamp(2, MAX_WORKERS)
+            .min(free_workers);
+        let sources: Arc<[(usize, PathBuf)]> = Arc::from(pending);
+        let total = sources.len();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<PathBuf>)>();
+        let next = Arc::new(AtomicUsize::new(0));
+        for _ in 0..workers {
+            ICON_WORKERS.fetch_add(1, Ordering::SeqCst);
+            let tx = tx.clone();
+            let next = next.clone();
+            let sources = sources.clone();
+            let spawned = std::thread::Builder::new()
+                .name("kestrel-app-icon".into())
+                .spawn(move || {
+                    let _guard = IconWorkerGuard;
+                    loop {
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        let Some((slot, path)) = sources.get(index) else {
+                            break;
+                        };
+                        let icon = resolve_windows_icon(path);
+                        if tx.send((*slot, icon)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                ICON_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        drop(tx);
+        let mut remaining = total;
+        let deadline = Instant::now() + ICON_TIMEOUT;
+        while remaining > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok((slot, icon)) => {
+                    if let Some(existing) = icons.get_mut(slot) {
+                        *existing = icon;
+                        remaining -= 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    for (entry, icon) in entries.iter_mut().zip(icons) {
+        entry.icon_path = icon;
+    }
 }
 
 #[cfg(windows)]
@@ -1616,13 +1687,22 @@ fn windows_entry_for_path(path: &Path, ext: &str) -> Option<AppEntry> {
     // Extract target executable hints from the shortcut payload so our
     // index does the same.
     if ext == "lnk" {
-        if let Ok(bytes) = fs::read(path) {
-            for hint in extract_lnk_hints(&bytes) {
-                search.push(' ');
-                search.push_str(&hint);
+        if fs::metadata(path)
+            .ok()
+            .is_some_and(|meta| meta.len() <= 1_048_576)
+        {
+            if let Ok(bytes) = fs::read(path) {
+                for hint in extract_lnk_hints(&bytes) {
+                    search.push(' ');
+                    search.push_str(&hint);
+                }
             }
         }
-    } else if ext == "url" {
+    } else if ext == "url"
+        && fs::metadata(path)
+            .ok()
+            .is_some_and(|meta| meta.len() <= 1_048_576)
+    {
         if let Ok(text) = fs::read_to_string(path) {
             for line in text.lines() {
                 if let Some(url) = line.strip_prefix("URL=") {
@@ -1972,7 +2052,7 @@ unsafe fn read_icon_mask(
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 1;
     bmi.bmiHeader.biCompression = BI_RGB;
-    let stride = ((width as usize + 31) / 32) * 4;
+    let stride = (width as usize).div_ceil(32) * 4;
     let mut bits = vec![0u8; stride * height as usize];
     let lines = GetDIBits(
         hdc,

@@ -90,7 +90,6 @@ fn is_macos_app_bundle_name(name: &str) -> bool {
     cfg!(target_os = "macos") && name.to_ascii_lowercase().ends_with(".app")
 }
 
-#[cfg(windows)]
 fn is_windows_shortcut(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".lnk") || lower.ends_with(".url")
@@ -222,12 +221,23 @@ impl FileIndex {
     pub fn apply_update(&mut self, update: &IncrementalUpdate) -> bool {
         let mut changed = false;
         if !update.removals.is_empty() {
+            let removals: HashSet<&Path> = update
+                .removals
+                .iter()
+                .map(|removed| removed.as_path())
+                .collect();
             let before = self.entries.len();
             self.entries.retain(|entry| {
-                !update
-                    .removals
-                    .iter()
-                    .any(|removed| entry.path == *removed || entry.path.starts_with(removed))
+                // Check ancestors instead of scanning every removal for every
+                // entry; large directory removals otherwise become O(N*M).
+                let mut candidate = Some(entry.path.as_path());
+                while let Some(path) = candidate {
+                    if removals.contains(path) {
+                        return false;
+                    }
+                    candidate = path.parent();
+                }
+                true
             });
             changed |= self.entries.len() != before;
         }
@@ -301,22 +311,21 @@ fn path_allowed(path: &Path, root: &Path, is_dir: bool, config: &IndexConfig) ->
             return false;
         }
     }
-    #[cfg(windows)]
-    if !is_dir
+    let shortcut = cfg!(windows)
+        && !is_dir
         && path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(is_windows_shortcut)
-    {
-        return false;
-    }
-    true
+            .is_some_and(is_windows_shortcut);
+    !shortcut
 }
 
 /// Turn a debounced batch of changed paths into an incremental index patch.
 /// Paths that still exist become upserts (directories include their subtree);
 /// paths that disappeared become removals (directories remove their subtree).
 pub fn collect_updates(config: &IndexConfig, dirty: &[PathBuf]) -> IncrementalUpdate {
+    const MAX_INCREMENTAL_UPSERTS: usize = 4_096;
+
     let mut update = IncrementalUpdate::default();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
@@ -326,6 +335,9 @@ pub fn collect_updates(config: &IndexConfig, dirty: &[PathBuf]) -> IncrementalUp
         }
     }
     while let Some(path) = queue.pop_front() {
+        if update.upserts.len() >= MAX_INCREMENTAL_UPSERTS {
+            break;
+        }
         let Some(root) = root_for_path(&config.roots, &path) else {
             continue;
         };
@@ -368,18 +380,73 @@ pub fn collect_updates(config: &IndexConfig, dirty: &[PathBuf]) -> IncrementalUp
         );
         update.removals.retain(|removed| removed != &path);
         update.upserts.push(entry);
-        if is_dir && !is_app_bundle {
+        if is_dir && !is_app_bundle && queue.len() < MAX_INCREMENTAL_UPSERTS {
             if let Ok(read_dir) = fs::read_dir(&path) {
                 for child in read_dir.flatten() {
                     let child_path = child.path();
                     if seen.insert(child_path.clone()) {
                         queue.push_back(child_path);
+                        if queue.len() >= MAX_INCREMENTAL_UPSERTS {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
     update
+}
+
+/// Whether a changed path could belong to the indexed tree. Used to discard
+/// noisy locations (for example AppData on Windows) before the debounce buffer.
+fn watcher_path_relevant(config: &IndexConfig, path: &Path) -> bool {
+    let Some(root) = root_for_path(&config.roots, path) else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() || components.len() > config.max_depth {
+        return false;
+    }
+    let last_index = components.len() - 1;
+    for (index, component) in components.iter().enumerate() {
+        let name = component.as_os_str().to_string_lossy();
+        if !config.include_hidden && name.starts_with('.') {
+            return false;
+        }
+        let last = index == last_index;
+        if !last && (skipped_dir(&name) || is_macos_app_bundle_name(&name)) {
+            return false;
+        }
+    }
+    let shortcut = cfg!(windows)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_windows_shortcut);
+    !shortcut
+}
+
+fn collect_watched_paths(
+    config: &IndexConfig,
+    paths: Vec<PathBuf>,
+    pending: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    limit: usize,
+) {
+    for path in paths {
+        if pending.len() >= limit {
+            break;
+        }
+        if !watcher_path_relevant(config, &path) {
+            continue;
+        }
+        if seen.insert(path.clone()) {
+            pending.push(path);
+        }
+    }
 }
 
 /// Watch the configured roots and invoke `on_update` with debounced patches.
@@ -394,7 +461,11 @@ where
 {
     use crossbeam_channel::{select, unbounded, RecvTimeoutError};
     use notify::{RecursiveMode, Watcher};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    const QUIET_PERIOD: Duration = Duration::from_millis(350);
+    const MAX_BATCH_WAIT: Duration = Duration::from_millis(1_200);
+    const MAX_DIRTY_PATHS: usize = 4_096;
 
     let (event_tx, event_rx) = unbounded::<Result<notify::Event, notify::Error>>();
     let mut watcher = notify::recommended_watcher(move |event| {
@@ -429,12 +500,39 @@ where
                     }
                     continue;
                 };
-                let mut dirty = event.paths;
+                let mut pending: Vec<PathBuf> = Vec::new();
+                let mut seen: HashSet<PathBuf> = HashSet::new();
+                collect_watched_paths(
+                    &config,
+                    event.paths,
+                    &mut pending,
+                    &mut seen,
+                    MAX_DIRTY_PATHS,
+                );
+                let deadline = Instant::now() + MAX_BATCH_WAIT;
                 // Coalesce bursts of events (editors often write several files
-                // for a single save) until the watcher stays quiet briefly.
+                // for a single save), but always flush at a bounded deadline so
+                // constant changes in ignored folders cannot grow this buffer
+                // forever or starve updates.
                 loop {
-                    match event_rx.recv_timeout(Duration::from_millis(350)) {
-                        Ok(Ok(event)) => dirty.extend(event.paths),
+                    if stop.try_recv().is_ok() {
+                        return Ok(());
+                    }
+                    if pending.len() >= MAX_DIRTY_PATHS {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match event_rx.recv_timeout(QUIET_PERIOD.min(remaining)) {
+                        Ok(Ok(event)) => collect_watched_paths(
+                            &config,
+                            event.paths,
+                            &mut pending,
+                            &mut seen,
+                            MAX_DIRTY_PATHS,
+                        ),
                         Ok(Err(_)) => continue,
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -446,10 +544,10 @@ where
                 if stop.try_recv().is_ok() {
                     return Ok(());
                 }
-                if dirty.is_empty() {
+                if pending.is_empty() {
                     continue;
                 }
-                let update = collect_updates(&config, &dirty);
+                let update = collect_updates(&config, &pending);
                 if !update.is_empty() {
                     on_update(update);
                 }
@@ -777,6 +875,54 @@ mod tests {
         let update = collect_updates(&config, &[root.join("folder")]);
         assert!(index.apply_update(&update));
         assert!(index.search("deep", 10).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watcher_filter_drops_ignored_and_out_of_depth_paths() {
+        let root = temp_dir("watch-filter");
+        let config = IndexConfig {
+            roots: vec![root.clone()],
+            max_entries: 100,
+            max_depth: 3,
+            include_hidden: false,
+        };
+        assert!(watcher_path_relevant(&config, &root.join("docs/note.txt")));
+        let hidden = root.join(".hidden/secret.txt");
+        assert!(!watcher_path_relevant(&config, &hidden));
+        let build = root.join("node_modules/pkg/index.js");
+        assert!(!watcher_path_relevant(&config, &build));
+        let skipped = root.join("target/out.bin");
+        assert!(!watcher_path_relevant(&config, &skipped));
+        let deep = root.join("a/b/c/d.txt");
+        assert!(!watcher_path_relevant(&config, &deep));
+        assert!(!watcher_path_relevant(
+            &config,
+            Path::new("/definitely/outside")
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_removal_matches_nested_paths() {
+        let root = temp_dir("remove-nested");
+        fs::create_dir_all(root.join("folder/sub")).unwrap();
+        fs::write(root.join("folder/sub/deep.txt"), "z").unwrap();
+        let config = IndexConfig {
+            roots: vec![root.clone()],
+            max_entries: 100,
+            max_depth: 4,
+            include_hidden: false,
+        };
+        let mut index = build_index(&config, |_| {});
+        let folder = root.join("folder");
+        let update = IncrementalUpdate {
+            removals: vec![folder.clone()],
+            ..Default::default()
+        };
+        assert!(index.apply_update(&update));
+        let still_present = index.entries.iter().any(|e| e.path.starts_with(&folder));
+        assert!(!still_present);
         let _ = fs::remove_dir_all(&root);
     }
 }

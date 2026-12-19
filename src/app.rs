@@ -220,6 +220,22 @@ fn clipboard_shortcut_label() -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppScanNotice {
+    Silent,
+    SettingsScanned,
+    SettingsRefreshed,
+}
+
+#[derive(Debug)]
+enum AppScanEvent {
+    Finished {
+        job: u64,
+        apps: Vec<AppEntry>,
+        notice: AppScanNotice,
+    },
+}
+
 #[derive(Debug)]
 enum FileEvent {
     CacheLoaded {
@@ -452,6 +468,11 @@ struct KeyActions {
 pub struct KestrelApp {
     config: Config,
     apps: Vec<AppEntry>,
+    app_scan_tx: Sender<AppScanEvent>,
+    app_scan_rx: Receiver<AppScanEvent>,
+    app_scan_job: u64,
+    apps_scanning: bool,
+    apps_scan_pending: Option<AppScanNotice>,
     files: Arc<FileIndex>,
     extensions: ExtensionManager,
     usage: UsageStore,
@@ -499,6 +520,7 @@ pub struct KestrelApp {
     file_watch_stop: Option<Sender<()>>,
     file_cache_dirty: bool,
     file_cache_save_at: Option<Instant>,
+    pending_file_updates: Vec<fileindex::IncrementalUpdate>,
 
     file_search_tx: Sender<FileSearchJob>,
     file_search_rx: Receiver<FileSearchResultMsg>,
@@ -517,6 +539,7 @@ pub struct KestrelApp {
     tray_available: bool,
     hide_taskbar: bool,
     taskbar_style_applied: bool,
+    taskbar_refresh_frames: u8,
     compact_window: bool,
     positioned: bool,
     last_requested_size: Option<Vec2>,
@@ -528,7 +551,11 @@ pub struct KestrelApp {
     startup_focus_requests: u8,
     hidden_at: Instant,
     wayland: bool,
+    // Retained for Wayland activation/troubleshooting even when unread on
+    // platforms that never populate them.
+    #[allow(dead_code)]
     wayland_display_ptr: Option<usize>,
+    #[allow(dead_code)]
     wayland_surface_ptr: Option<usize>,
     wayland_fallback_token: Option<String>,
     pending_activation: Option<(String, Instant)>,
@@ -552,7 +579,7 @@ impl KestrelApp {
         let _ = paths::ensure_app_dirs();
         let mut config = Config::load();
         config.sanitize();
-        let apps = apps::scan_applications(&config.app_dirs);
+        let apps = Vec::new();
         let mut usage = UsageStore::load();
         usage.prune(5_000);
         let mut clipboard = ClipboardHistory::load();
@@ -606,6 +633,7 @@ impl KestrelApp {
             Arc::new(move || wake_clipboard.repaint()),
         );
 
+        let (app_scan_tx, app_scan_rx) = unbounded::<AppScanEvent>();
         let (ext_tx, ext_rx) = unbounded();
         let (file_tx, file_rx) = unbounded();
         let (file_search_tx, file_search_job_rx) = unbounded::<FileSearchJob>();
@@ -723,6 +751,11 @@ impl KestrelApp {
         let mut app = Self {
             config,
             apps,
+            app_scan_tx,
+            app_scan_rx,
+            app_scan_job: 0,
+            apps_scanning: false,
+            apps_scan_pending: None,
             files: Arc::new(FileIndex::default()),
             extensions,
             usage,
@@ -766,6 +799,7 @@ impl KestrelApp {
             file_watch_stop: None,
             file_cache_dirty: false,
             file_cache_save_at: None,
+            pending_file_updates: Vec::new(),
             file_search_tx,
             file_search_rx,
             _file_search_thread: file_search_thread,
@@ -781,6 +815,7 @@ impl KestrelApp {
             tray_available,
             hide_taskbar,
             taskbar_style_applied: false,
+            taskbar_refresh_frames: if hide_taskbar { 2 } else { 0 },
             compact_window: true,
             positioned: false,
             last_requested_size: None,
@@ -807,9 +842,88 @@ impl KestrelApp {
             icon_cache: HashMap::new(),
             icon_failed: HashSet::new(),
         };
+        app.start_app_scan(&ctx, AppScanNotice::Silent);
         app.start_file_index(&ctx, true);
         app.update_results(&ctx);
         app
+    }
+
+    fn start_app_scan(&mut self, ctx: &Context, notice: AppScanNotice) {
+        if self.apps_scanning {
+            if notice != AppScanNotice::Silent || self.apps_scan_pending.is_none() {
+                self.apps_scan_pending = Some(notice);
+            }
+            return;
+        }
+        self.apps_scanning = true;
+        self.app_scan_job = self.app_scan_job.wrapping_add(1);
+        let job = self.app_scan_job;
+        let dirs = self.config.app_dirs.clone();
+        let tx = self.app_scan_tx.clone();
+        let worker_ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kestrel-app-scan".into())
+            .spawn(move || {
+                let scanned = apps::scan_applications(&dirs);
+                let _ = tx.send(AppScanEvent::Finished { job, apps: scanned, notice });
+                worker_ctx.request_repaint();
+            });
+        if let Err(error) = spawned {
+            self.apps_scanning = false;
+            let message = format!("Could not start the application scan: {error}");
+            eprintln!("kestrel: {message}");
+            if self.in_settings {
+                self.settings_message = Some(SettingsMessage {
+                    text: message,
+                    error: true,
+                });
+            } else {
+                self.show_toast(ToastKind::Error, message);
+            }
+        }
+    }
+
+    fn poll_app_scan_events(&mut self, ctx: &Context) {
+        while let Ok(event) = self.app_scan_rx.try_recv() {
+            match event {
+                AppScanEvent::Finished { job, apps, notice } => {
+                    if job != self.app_scan_job {
+                        continue;
+                    }
+                    self.apps_scanning = false;
+                    self.apps = apps;
+                    self.icon_cache.clear();
+                    self.icon_failed.clear();
+                    if self.apps_scan_pending.is_none() {
+                        if self.in_settings {
+                            match notice {
+                                AppScanNotice::Silent => {}
+                                AppScanNotice::SettingsScanned => {
+                                    self.settings_message = Some(SettingsMessage {
+                                        text: format!("Scanned {} applications", self.apps.len()),
+                                        error: false,
+                                    });
+                                }
+                                AppScanNotice::SettingsRefreshed => {
+                                    self.settings_message = Some(SettingsMessage {
+                                        text: format!(
+                                            "Refreshed applications · {} installed",
+                                            self.apps.len()
+                                        ),
+                                        error: false,
+                                    });
+                                }
+                            }
+                        } else {
+                            self.update_results(ctx);
+                        }
+                    }
+                    if let Some(pending) = self.apps_scan_pending.take() {
+                        self.start_app_scan(ctx, pending);
+                    }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -820,6 +934,7 @@ impl KestrelApp {
         if let Some(stop) = self.file_watch_stop.take() {
             let _ = stop.send(());
         }
+        self.pending_file_updates.clear();
         self.file_cache_dirty = false;
         self.file_cache_save_at = None;
         self.file_job_id = self.file_job_id.wrapping_add(1);
@@ -918,24 +1033,36 @@ impl KestrelApp {
                 }
                 FileEvent::Incremental { job, update } => {
                     if job == self.file_job_id {
-                        let (changed, count) = {
-                            let index = Arc::make_mut(&mut self.files);
-                            let changed = index.apply_update(&update);
-                            (changed, index.entries.len())
-                        };
-                        if changed {
-                            self.bump_file_search_generation();
-                            self.file_progress = count;
-                            self.file_cache_dirty = true;
-                            self.file_cache_save_at =
-                                Some(Instant::now() + Duration::from_millis(1500));
-                            refresh = true;
-                        }
+                        self.pending_file_updates.push(update);
                     }
                 }
             }
         }
-        if refresh && !self.in_settings {
+        if !self.pending_file_updates.is_empty() {
+            let unique = Arc::get_mut(&mut self.files).is_some();
+            // A background search or cache save may briefly hold a snapshot.
+            // Wait for it to finish instead of cloning a large index on the
+            // UI thread, unless updates pile up.
+            if unique || self.pending_file_updates.len() >= 64 {
+                let pending = std::mem::take(&mut self.pending_file_updates);
+                let index = Arc::make_mut(&mut self.files);
+                let mut changed = false;
+                for update in pending {
+                    changed |= index.apply_update(&update);
+                }
+                let count = index.entries.len();
+                if changed {
+                    self.bump_file_search_generation();
+                    self.file_progress = count;
+                    self.file_cache_dirty = true;
+                    self.file_cache_save_at = Some(Instant::now() + Duration::from_millis(1500));
+                    refresh = true;
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        if refresh && !self.in_settings && !self.hidden {
             self.update_results(ctx);
         }
     }
@@ -971,7 +1098,7 @@ impl KestrelApp {
         if changed {
             self.clipboard.cleanup_images();
             let _ = self.clipboard.save();
-            if !self.in_settings {
+            if !self.in_settings && !self.hidden {
                 self.update_results(ctx);
             }
         }
@@ -1476,7 +1603,7 @@ impl KestrelApp {
                 self.reload_all(ctx);
                 self.show_toast(
                     ToastKind::Success,
-                    "Reloaded configuration, apps and extensions",
+                    "Reloaded configuration and extensions; refreshing apps…",
                 );
             }
             Action::Hide => {
@@ -1914,7 +2041,7 @@ impl KestrelApp {
                 self.show_toast(ToastKind::Warning, error);
             }
         }
-        self.apps = apps::scan_applications(&self.config.app_dirs);
+        self.start_app_scan(ctx, AppScanNotice::Silent);
         self.extensions.reload();
         self.bump_file_search_generation();
         self.icon_cache.clear();
@@ -2098,6 +2225,8 @@ impl KestrelApp {
         } else {
             if self.hide_taskbar {
                 crate::platform::tray::minimize_to_tray();
+                self.taskbar_style_applied = true;
+                self.taskbar_refresh_frames = 0;
             }
             // X11 iconify hints can be ignored by some window managers for
             // undecorated skip-taskbar windows. Unmapping the window is
@@ -2155,7 +2284,8 @@ impl KestrelApp {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         }
         if self.hide_taskbar {
-            crate::platform::tray::set_taskbar_tab_visible(false);
+            self.taskbar_style_applied = false;
+            self.taskbar_refresh_frames = 2;
         }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
@@ -2204,7 +2334,8 @@ impl KestrelApp {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         }
         if self.hide_taskbar {
-            crate::platform::tray::set_taskbar_tab_visible(false);
+            self.taskbar_style_applied = false;
+            self.taskbar_refresh_frames = 2;
         }
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::viewport::WindowLevel::AlwaysOnTop,
@@ -3970,9 +4101,7 @@ impl KestrelApp {
                 "Aliases appear when you type their keyword (for example `docs` or `gh q {query}`); `{query}` is replaced with the text after the keyword. Pin any result to favorites with Ctrl+K in the launcher.",
             );
             ui.add_space(6.0);
-            let alias_count = self.config.aliases.len();
-            for index in 0..alias_count {
-                let alias = &mut self.config.aliases[index];
+            for (index, alias) in self.config.aliases.iter_mut().enumerate() {
                 let kind = AliasActionKind::of(&alias.action);
                 let target = AliasActionKind::target_text(&alias.action);
                 let mut new_kind = kind;
@@ -4155,6 +4284,11 @@ impl KestrelApp {
         }
 
         let apps_count = self.apps.len();
+        let apps_stat = if self.apps_scanning {
+            "Scanning…".to_string()
+        } else {
+            format_count(apps_count)
+        };
         let extension_count = self.extensions.extensions.len();
         let command_count = self.extensions.command_count();
         let files_ready = self.files.ready;
@@ -4168,7 +4302,7 @@ impl KestrelApp {
             settings_heading(ui, theme, "Status");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                settings_stat(ui, theme, "Applications", &format_count(apps_count));
+                settings_stat(ui, theme, "Applications", &apps_stat);
                 settings_stat(ui, theme, "Extensions", &format_count(extension_count));
                 settings_stat(ui, theme, "Commands", &format_count(command_count));
                 settings_stat(ui, theme, "Files indexed", &format_count(files_count));
@@ -4212,13 +4346,11 @@ impl KestrelApp {
             });
         });
         if refresh_apps {
-            self.apps = apps::scan_applications(&self.config.app_dirs);
-            self.icon_cache.clear();
-            self.icon_failed.clear();
             self.settings_message = Some(SettingsMessage {
-                text: format!("Refreshed applications · {} installed", self.apps.len()),
+                text: "Scanning applications…".into(),
                 error: false,
             });
+            self.start_app_scan(ctx, AppScanNotice::SettingsRefreshed);
         }
         if reload_extensions {
             self.extensions.reload();
@@ -4482,13 +4614,13 @@ impl KestrelApp {
                 .collect();
             self.config.app_dirs = dirs;
             self.save_config_now();
-            self.apps = apps::scan_applications(&self.config.app_dirs);
             self.icon_cache.clear();
             self.icon_failed.clear();
             self.settings_message = Some(SettingsMessage {
-                text: format!("Scanned {} applications", self.apps.len()),
+                text: "Scanning applications…".into(),
                 error: false,
             });
+            self.start_app_scan(ctx, AppScanNotice::SettingsScanned);
         }
 
         let status = if !self.config.file_index_enabled {
@@ -4647,8 +4779,7 @@ impl KestrelApp {
                 "Search snippets with your snippet keyword and press Enter to copy. Global auto-expansion is not implemented yet.",
             );
             ui.add_space(6.0);
-            let count = self.config.snippets.len();
-            for index in 0..count {
+            for (index, snippet) in self.config.snippets.iter_mut().enumerate() {
                 Frame::NONE
                     .fill(theme.surface_alt)
                     .stroke(Stroke::new(1.0_f32, theme.border))
@@ -4656,7 +4787,6 @@ impl KestrelApp {
                     .inner_margin(Margin::same(10))
                     .outer_margin(Margin::symmetric(0, 4))
                     .show(ui, |ui| {
-                        let snippet = &mut self.config.snippets[index];
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             ui.add_sized(
@@ -5201,10 +5331,18 @@ impl KestrelApp {
 
     fn post_frame(&mut self, ctx: &Context) {
         let now = Instant::now();
-        if self.hide_taskbar && !self.taskbar_style_applied && !self.hidden {
-            self.taskbar_style_applied = crate::platform::tray::set_taskbar_tab_visible(false);
-            if !self.taskbar_style_applied {
-                ctx.request_repaint_after(Duration::from_millis(50));
+        if self.hide_taskbar && !self.hidden && !self.taskbar_style_applied {
+            if self.taskbar_refresh_frames > 0 {
+                // Winit applies viewport commands (and may rewrite the window
+                // style) after this frame; wait a frame before re-applying.
+                self.taskbar_refresh_frames -= 1;
+                ctx.request_repaint_after(Duration::from_millis(30));
+            } else {
+                self.taskbar_style_applied =
+                    crate::platform::tray::set_taskbar_tab_visible(false);
+                if !self.taskbar_style_applied {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
             }
         }
         if self.config_dirty {
@@ -5371,6 +5509,7 @@ impl eframe::App for KestrelApp {
             self.schedule_activation(ctx, token);
         }
         self.poll_hotkey_status(ctx);
+        self.poll_app_scan_events(ctx);
         if self.hidden {
             let (focused, minimized) = ctx.input(|input| {
                 let viewport = input.viewport();
@@ -5394,10 +5533,10 @@ impl eframe::App for KestrelApp {
                 // window manager. Treat it as a fresh launcher invocation.
                 self.show_window(ctx);
             } else {
-                if self.hide_taskbar {
-                    // Minimizing can make Explorer recreate the taskbar tab.
-                    crate::platform::tray::set_taskbar_tab_visible(false);
-                }
+                // Keep draining background events while hidden so their
+                // channels cannot accumulate for hours in the background.
+                self.poll_file_events(ctx);
+                self.poll_clipboard_events(ctx);
                 return;
             }
         }
@@ -5405,7 +5544,7 @@ impl eframe::App for KestrelApp {
             self.reload_all(ctx);
             self.show_toast(
                 ToastKind::Success,
-                "Reloaded configuration, apps and extensions",
+                "Reloaded configuration and extensions; refreshing apps…",
             );
         }
         if !self.positioned {

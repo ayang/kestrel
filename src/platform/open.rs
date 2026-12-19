@@ -60,16 +60,19 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let status = Command::new("explorer.exe")
+        // Spawn and return immediately: explorer.exe may take a while to
+        // forward the request to the running shell, and the UI must stay
+        // responsive.
+        let spawned = Command::new("explorer.exe")
             .arg(format!("/select,{}", path.display()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        return match status {
-            Ok(status) if status.success() => Ok(()),
-            _ => open_path(path.parent().unwrap_or(path)),
-        };
+            .spawn();
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(_) => open_path(path.parent().unwrap_or(path)),
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -118,10 +121,10 @@ pub fn open_with(path: &Path) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        return match spawned {
+        match spawned {
             Ok(_) => Ok(()),
             Err(_) => open_path(path),
-        };
+        }
     }
     #[cfg(target_os = "macos")]
     {
