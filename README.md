@@ -42,6 +42,10 @@ cargo build --release
 ./target/release/kestrel
 ```
 
+### 打包与发布
+
+各平台安装包脚本位于 `scripts/`：`package-linux.sh`（`.tar.gz` 与 `.deb`）、`package-windows.ps1`（含 `install.ps1` 的 `.zip`）、`package-macos.sh`（`Kestrel.app` 的 `.tar.gz` 与 `.dmg`）。推送 `v*` 标签会触发 `.github/workflows/release.yml` 构建所有平台产物并发布到 GitHub Release；也可用 `scripts/publish-release.sh` 本地发布。详细步骤见 [打包与发布](docs/RELEASE.md)。
+
 首次运行默认全局热键为 `Alt+Space`（切换显示/置前/隐藏）。Windows、macOS 和 X11 使用系统热键注册；Linux Wayland 通过 XDG Desktop Portal 的 `GlobalShortcuts` 接口注册，桌面可能弹出确认对话框；不支持该 portal 时可把系统快捷键绑定到 `kestrel --show`。Linux 托盘图标需要 StatusNotifierItem 支持（GNOME 需安装并启用 AppIndicator/KStatusNotifierItem 扩展）。完整平台差异见 [平台支持矩阵](docs/PLATFORM.md)。
 
 安装示例扩展与内置预设：
@@ -189,8 +193,9 @@ src/               核心库与桌面应用
   platform/        应用扫描、打开/定位、剪贴板、热键、托盘、系统命令
   theme.rs         UI 设计令牌
   icons.rs         矢量图标绘制
-examples/          可运行的扩展示例
-docs/              架构、平台/功能矩阵、扩展文档、剪贴板手册、截图
+examples/          可运行的扩展示例与打包图标导出
+scripts/           各平台安装包与 GitHub Release 发布脚本
+docs/              架构、平台/功能矩阵、扩展文档、剪贴板手册、发布流程、截图
 tests/             扩展与示例端到端测试
 AGENTS.md          AI 助手开发规范与安全红线
 ```

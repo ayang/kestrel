@@ -374,7 +374,7 @@ fn cmd_run_extension(args: &[String]) -> i32 {
     if !manager.is_enabled(&extension.id) {
         eprintln!("warning: extension `{}` is disabled", extension.id);
     }
-    let outcome = engine::run_command(&extension, &command, &query, &keyword);
+    let outcome = engine::run_command(extension, &command, &query, &keyword);
     let mut errors = outcome.errors.clone();
     if !dry_run && errors.is_empty() {
         let config = Config::load();

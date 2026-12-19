@@ -2353,7 +2353,7 @@ impl KestrelApp {
         } else {
             &mut self.launcher_center
         };
-        let changed = slot.map_or(true, |old| (old - center).length() > 0.5);
+        let changed = slot.is_none_or(|old| (old - center).length() > 0.5);
         if changed {
             *slot = Some(center);
             if persist {
@@ -2419,10 +2419,9 @@ impl KestrelApp {
         if !pending_hotkey.is_empty()
             && pending_hotkey != self.config.hotkey
             && self.pending_portal_hotkey.as_deref() != Some(pending_hotkey.as_str())
+            && !self.save_and_apply_hotkey(ctx)
         {
-            if !self.save_and_apply_hotkey(ctx) {
-                return;
-            }
+            return;
         }
         self.capture_current_center(ctx, true, true);
         self.window_dragging = false;
@@ -5967,8 +5966,7 @@ fn hotkey_spec_main_key(spec: &str) -> Option<egui::Key> {
     let token = spec
         .split('+')
         .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .last()?;
+        .rfind(|token| !token.is_empty())?;
     let lower = token.to_ascii_lowercase();
     let normalized = match lower.as_str() {
         "space" | "spacebar" => "Space",

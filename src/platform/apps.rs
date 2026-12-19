@@ -918,8 +918,10 @@ fn preferred_icon_themes() -> Vec<String> {
     themes
 }
 
+type IconIndexCache = OnceLock<Mutex<Option<(String, Arc<IconIndex>)>>>;
+
 fn icon_index() -> Arc<IconIndex> {
-    static CACHE: OnceLock<Mutex<Option<(String, Arc<IconIndex>)>>> = OnceLock::new();
+    static CACHE: IconIndexCache = OnceLock::new();
     let themes = preferred_icon_themes();
     let data_roots = icon_data_roots();
     let mut theme_roots = vec![crate::platform::paths::home_dir().join(".icons")];

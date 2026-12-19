@@ -130,9 +130,7 @@ fn prefix_suffix(candidate: &str, query: &str) -> Option<String> {
 }
 
 fn same_char(a: char, b: char) -> bool {
-    a == b
-        || a.to_ascii_lowercase() == b.to_ascii_lowercase()
-        || a.to_lowercase().eq(b.to_lowercase())
+    a.eq_ignore_ascii_case(&b) || a.to_lowercase().eq(b.to_lowercase())
 }
 
 #[cfg(test)]

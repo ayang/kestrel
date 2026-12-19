@@ -91,6 +91,7 @@ pub fn core_search(
 }
 
 /// Like [`core_search`], but file matches are supplied by a background worker.
+#[allow(clippy::too_many_arguments)]
 pub fn core_search_with_files(
     query: &str,
     config: &Config,
@@ -117,6 +118,7 @@ pub fn core_search_with_files(
 /// Like [`core_search_with_files`], with an extension match treated as the
 /// highest-priority group while ordinary application and file matches remain
 /// available below it.
+#[allow(clippy::too_many_arguments)]
 pub fn core_search_with_files_and_extension(
     query: &str,
     config: &Config,
@@ -192,6 +194,7 @@ pub fn search_files_for_query(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_core_search(
     query: &str,
     config: &Config,
@@ -2131,8 +2134,10 @@ mod tests {
 
     #[test]
     fn rich_clipboard_items_render_with_actions() {
-        let mut config = Config::default();
-        config.clipboard_enabled = true;
+        let config = Config {
+            clipboard_enabled: true,
+            ..Config::default()
+        };
         let mut history = ClipboardHistory::default();
         history.add_image("clip-test.png".into(), 10, 10, 0);
         history.add_files(vec!["/tmp/a.txt".into(), "/tmp/b.txt".into()], 11, 10, 0);
