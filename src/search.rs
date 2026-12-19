@@ -189,9 +189,7 @@ pub fn search_files_for_query(
         return FileSearchOutcome::Append(Vec::new());
     }
     let query_lower = trimmed.to_lowercase();
-    FileSearchOutcome::Append(normal_file_items(
-        &query_lower, config, files, usage, 14,
-    ))
+    FileSearchOutcome::Append(normal_file_items(&query_lower, config, files, usage, 14))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2081,10 +2079,7 @@ mod tests {
                     &ClipboardHistory::default(),
                     &[],
                 );
-                assert!(result
-                    .items
-                    .iter()
-                    .any(|item| item.title == "budget.txt"));
+                assert!(result.items.iter().any(|item| item.title == "budget.txt"));
             }
             _ => panic!("ordinary query must append file items"),
         }
@@ -2197,7 +2192,11 @@ mod tests {
                 .iter()
                 .any(|item| item.kind == ItemKind::Application && item.title == "微信"),
             "{:?}",
-            result.items.iter().map(|item| &item.title).collect::<Vec<_>>()
+            result
+                .items
+                .iter()
+                .map(|item| &item.title)
+                .collect::<Vec<_>>()
         );
         let files = FileIndex {
             entries: vec![FileEntry {

@@ -851,9 +851,10 @@ mod tests {
             include_hidden: false,
         };
         let mut index = build_index(&config, |_| {});
-        assert!(index.search("wx", 10).iter().any(|(_, entry)| entry
-            .path
-            .ends_with("微信.txt")));
+        assert!(index
+            .search("wx", 10)
+            .iter()
+            .any(|(_, entry)| entry.path.ends_with("微信.txt")));
 
         fs::write(root.join("second.txt"), "y").unwrap();
         let update = collect_updates(&config, &[root.join("second.txt")]);

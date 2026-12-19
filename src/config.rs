@@ -529,9 +529,7 @@ mod tests {
                 Alias {
                     name: "Empty".into(),
                     keyword: "e".into(),
-                    action: ShortcutAction::Path {
-                        path: "   ".into(),
-                    },
+                    action: ShortcutAction::Path { path: "   ".into() },
                 },
             ],
             favorites: vec![

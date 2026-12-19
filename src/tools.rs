@@ -195,7 +195,10 @@ fn try_color(input: &str) -> Option<CalcResult> {
             f64::from(r),
         );
     }
-    if let Some(rest) = lower.strip_prefix("rgb(").and_then(|rest| rest.strip_suffix(')')) {
+    if let Some(rest) = lower
+        .strip_prefix("rgb(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
         let parts: Vec<&str> = rest
             .split(|ch: char| ch == ',' || ch.is_whitespace())
             .filter(|part| !part.is_empty())
@@ -393,8 +396,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
             w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for index in 16..64 {
-            let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
-            let s1 = w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
             w[index] = w[index - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[index - 7])
@@ -462,8 +469,16 @@ mod tests {
     #[test]
     fn color_conversion() {
         let result = evaluate("#ff8800").unwrap();
-        assert!(result.answer.starts_with("rgb(255 136 0)"), "{}", result.answer);
-        assert!(result.answer.contains("hsl(32 100% 50%)"), "{}", result.answer);
+        assert!(
+            result.answer.starts_with("rgb(255 136 0)"),
+            "{}",
+            result.answer
+        );
+        assert!(
+            result.answer.contains("hsl(32 100% 50%)"),
+            "{}",
+            result.answer
+        );
         let result = evaluate("#f80").unwrap();
         assert!(result.answer.starts_with("rgb(255 136 0)"));
         let result = evaluate("rgb(255, 136, 0)").unwrap();

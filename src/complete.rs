@@ -33,7 +33,11 @@ pub struct CompletionMatch {
 
 /// Return inline completions for the current query, best first. Every match
 /// extends the query (the query is a case-insensitive prefix of `full`).
-pub fn matches(query: &str, config: &Config, extensions: &ExtensionManager) -> Vec<CompletionMatch> {
+pub fn matches(
+    query: &str,
+    config: &Config,
+    extensions: &ExtensionManager,
+) -> Vec<CompletionMatch> {
     if query.is_empty() || query.starts_with('>') {
         return Vec::new();
     }
@@ -142,10 +146,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "kestrel-complete-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kestrel-complete-{}-{nanos}", std::process::id()));
         let ext_dir = dir.join("text-tools");
         std::fs::create_dir_all(&ext_dir).unwrap();
         std::fs::write(ext_dir.join("main.js"), "function run() {}").unwrap();

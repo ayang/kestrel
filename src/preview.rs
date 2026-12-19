@@ -15,18 +15,9 @@ const DIRECTORY_ENTRIES: usize = 40;
 
 #[derive(Clone, Debug)]
 pub enum PreviewKind {
-    Text {
-        content: String,
-        truncated: bool,
-    },
-    Image {
-        width: u32,
-        height: u32,
-    },
-    Directory {
-        entries: Vec<String>,
-        total: usize,
-    },
+    Text { content: String, truncated: bool },
+    Image { width: u32, height: u32 },
+    Directory { entries: Vec<String>, total: usize },
     Binary,
 }
 
@@ -151,10 +142,9 @@ pub fn summary(data: &PreviewData) -> String {
             truncate_chars(first.trim(), 80)
         }
         PreviewKind::Image { width, height } => format!("Image {width}×{height}"),
-        PreviewKind::Directory { total, .. } => format!(
-            "{total} item{}",
-            if *total == 1 { "" } else { "s" }
-        ),
+        PreviewKind::Directory { total, .. } => {
+            format!("{total} item{}", if *total == 1 { "" } else { "s" })
+        }
         PreviewKind::Binary => "Binary file".to_string(),
     }
 }

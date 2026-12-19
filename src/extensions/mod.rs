@@ -514,8 +514,7 @@ mod tests {
     #[test]
     fn command_completion_helpers_filter_by_prefix() {
         let mut extension = multi_command_extension();
-        extension.commands[0].completions =
-            vec!["hello".into(), "help".into(), "world".into()];
+        extension.commands[0].completions = vec!["hello".into(), "help".into(), "world".into()];
         let command = &extension.commands[0];
         assert_eq!(
             extension.first_completion(command, "h").as_deref(),

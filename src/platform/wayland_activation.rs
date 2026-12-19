@@ -123,12 +123,15 @@ fn activate_surface(display: *mut c_void, surface: *mut c_void, token: &str) -> 
 /// Request a fresh activation token while the window still has focus. The
 /// token is later used as a fallback when a show request arrives without a
 /// host-provided token (for example `kestrel --show`).
-pub fn request_activation_token(display: *mut c_void, surface: *mut c_void) -> Result<String, String> {
+pub fn request_activation_token(
+    display: *mut c_void,
+    surface: *mut c_void,
+) -> Result<String, String> {
     unsafe {
         let backend = wayland_backend::sys::client::Backend::from_foreign_display(display.cast());
         let connection = Connection::from_backend(backend);
-        let (globals, mut queue) = registry_queue_init::<TokenState>(&connection)
-            .map_err(|error| error.to_string())?;
+        let (globals, mut queue) =
+            registry_queue_init::<TokenState>(&connection).map_err(|error| error.to_string())?;
         let queue_handle = queue.handle();
         let activation: XdgActivationV1 = globals
             .bind(&queue_handle, 1..=1, ())

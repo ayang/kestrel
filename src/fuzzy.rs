@@ -87,8 +87,8 @@ impl Scratch {
         let Some(second) = terms.next() else {
             return self.score_lower(query_lower, haystack_lower);
         };
-        let mut total = self.score_lower(first, haystack_lower)?
-            + self.score_lower(second, haystack_lower)?;
+        let mut total =
+            self.score_lower(first, haystack_lower)? + self.score_lower(second, haystack_lower)?;
         for term in terms {
             total += self.score_lower(term, haystack_lower)?;
         }
@@ -314,7 +314,10 @@ mod tests {
                 "query={query:?} haystack={haystack:?}"
             );
         }
-        for (query, haystack) in [("chrome google", "google chrome"), ("zzz google", "google chrome")] {
+        for (query, haystack) in [
+            ("chrome google", "google chrome"),
+            ("zzz google", "google chrome"),
+        ] {
             assert_eq!(
                 could_match_terms(query, haystack),
                 score_terms(query, haystack).is_some(),

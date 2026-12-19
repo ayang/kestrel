@@ -642,8 +642,7 @@ impl KestrelApp {
         let file_search_thread = std::thread::Builder::new()
             .name("kestrel-file-search".into())
             .spawn(move || {
-                let mut cache: HashMap<(u64, String), search::FileSearchOutcome> =
-                    HashMap::new();
+                let mut cache: HashMap<(u64, String), search::FileSearchOutcome> = HashMap::new();
                 let mut cache_generation = 0u64;
                 while let Ok(mut job) = file_search_job_rx.recv() {
                     // Coalesce queued keystrokes: only the newest query matters.
@@ -865,7 +864,11 @@ impl KestrelApp {
             .name("kestrel-app-scan".into())
             .spawn(move || {
                 let scanned = apps::scan_applications(&dirs);
-                let _ = tx.send(AppScanEvent::Finished { job, apps: scanned, notice });
+                let _ = tx.send(AppScanEvent::Finished {
+                    job,
+                    apps: scanned,
+                    notice,
+                });
                 worker_ctx.request_repaint();
             });
         if let Err(error) = spawned {
@@ -985,14 +988,12 @@ impl KestrelApp {
                 ctx.request_repaint();
                 let watch_tx = tx.clone();
                 let watch_ctx = ctx.clone();
-                if let Err(error) = fileindex::run_watcher_blocking(
-                    index_config,
-                    watch_stop_rx,
-                    move |update| {
+                if let Err(error) =
+                    fileindex::run_watcher_blocking(index_config, watch_stop_rx, move |update| {
                         let _ = watch_tx.send(FileEvent::Incremental { job, update });
                         watch_ctx.request_repaint();
-                    },
-                ) {
+                    })
+                {
                     eprintln!("kestrel: {error}");
                 }
             });
@@ -1843,7 +1844,9 @@ impl KestrelApp {
                 let Some(path) = item.reveal_target() else {
                     return;
                 };
-                let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned())
+                let Some(name) = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
                 else {
                     return;
                 };
@@ -2355,8 +2358,7 @@ impl KestrelApp {
                 // Let egui/winit process the resize/resize/map commands from
                 // this frame before asking the compositor to activate the
                 // surface; applying the token in the same frame is racy.
-                self.pending_activation =
-                    Some((token, Instant::now() + Duration::from_millis(35)));
+                self.pending_activation = Some((token, Instant::now() + Duration::from_millis(35)));
                 ctx.request_repaint_after(Duration::from_millis(35));
             } else {
                 // No host token was provided (for example an IPC show). The
@@ -2420,9 +2422,10 @@ impl KestrelApp {
         let window_center = ctx
             .input(|input| input.viewport().outer_rect)
             .map(|rect| rect.center());
-        let reference = saved
-            .or(window_center)
-            .unwrap_or(Pos2::new(self.monitor_origin.x + 1.0, self.monitor_origin.y + 1.0));
+        let reference = saved.or(window_center).unwrap_or(Pos2::new(
+            self.monitor_origin.x + 1.0,
+            self.monitor_origin.y + 1.0,
+        ));
         #[cfg(all(unix, not(target_os = "macos")))]
         if !self.wayland {
             let ppp = ctx.pixels_per_point();
@@ -2636,9 +2639,7 @@ impl KestrelApp {
         ctx.input_mut(|input| {
             input.events.retain(|event| match event {
                 egui::Event::Key {
-                    key,
-                    pressed: true,
-                    ..
+                    key, pressed: true, ..
                 } if *key == guard.key => {
                     guard_activity = true;
                     false
@@ -2664,9 +2665,7 @@ impl KestrelApp {
                     guard_activity = true;
                     false
                 }
-                egui::Event::Text(text)
-                    if !text.is_empty() && text.chars().any(|ch| ch != ' ') =>
-                {
+                egui::Event::Text(text) if !text.is_empty() && text.chars().any(|ch| ch != ' ') => {
                     // The user started typing a real query; stop suppressing.
                     finished = true;
                     true
@@ -5338,8 +5337,7 @@ impl KestrelApp {
                 self.taskbar_refresh_frames -= 1;
                 ctx.request_repaint_after(Duration::from_millis(30));
             } else {
-                self.taskbar_style_applied =
-                    crate::platform::tray::set_taskbar_tab_visible(false);
+                self.taskbar_style_applied = crate::platform::tray::set_taskbar_tab_visible(false);
                 if !self.taskbar_style_applied {
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
@@ -5778,114 +5776,114 @@ fn ui_preview_panel(
             ui.set_min_height((height - 24.0).max(120.0));
             ui.set_max_height(height);
             ui.vertical(|ui| {
-            ui.label(
-                RichText::new("PREVIEW")
-                    .font(theme::bold(10.0))
-                    .color(theme.faint),
-            );
-            ui.label(
-                RichText::new(truncate_chars(&data.title, 36))
-                    .font(theme::bold(13.5))
-                    .color(theme.text),
-            );
-            ui.label(
-                RichText::new(truncate_chars(&data.meta, 52))
-                    .font(egui::FontId::proportional(10.5))
-                    .color(theme.muted),
-            );
-            ui.add_space(4.0);
-            ui.separator();
-            ScrollArea::vertical()
-                .id_salt("kestrel_preview_scroll")
-                .auto_shrink([false, false])
-                .max_height((height - 92.0).max(80.0))
-                .show(ui, |ui| match &data.kind {
-                    PreviewKind::Text { content, truncated } => {
-                        if content.trim().is_empty() {
-                            ui.label(
-                                RichText::new("(empty file)")
-                                    .font(egui::FontId::proportional(11.5))
-                                    .color(theme.muted),
-                            );
-                        } else {
-                            ui.add(egui::Label::new(
-                                RichText::new(content.as_str())
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme.text),
-                            ));
+                ui.label(
+                    RichText::new("PREVIEW")
+                        .font(theme::bold(10.0))
+                        .color(theme.faint),
+                );
+                ui.label(
+                    RichText::new(truncate_chars(&data.title, 36))
+                        .font(theme::bold(13.5))
+                        .color(theme.text),
+                );
+                ui.label(
+                    RichText::new(truncate_chars(&data.meta, 52))
+                        .font(egui::FontId::proportional(10.5))
+                        .color(theme.muted),
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt("kestrel_preview_scroll")
+                    .auto_shrink([false, false])
+                    .max_height((height - 92.0).max(80.0))
+                    .show(ui, |ui| match &data.kind {
+                        PreviewKind::Text { content, truncated } => {
+                            if content.trim().is_empty() {
+                                ui.label(
+                                    RichText::new("(empty file)")
+                                        .font(egui::FontId::proportional(11.5))
+                                        .color(theme.muted),
+                                );
+                            } else {
+                                ui.add(egui::Label::new(
+                                    RichText::new(content.as_str())
+                                        .font(egui::FontId::monospace(11.0))
+                                        .color(theme.text),
+                                ));
+                            }
+                            if *truncated {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("… preview truncated")
+                                        .font(egui::FontId::proportional(10.5))
+                                        .color(theme.faint),
+                                );
+                            }
                         }
-                        if *truncated {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("… preview truncated")
+                        PreviewKind::Image {
+                            width,
+                            height: image_height,
+                        } => {
+                            if let Some(texture) = texture {
+                                let max_w = PREVIEW_WIDTH - 24.0;
+                                let max_h = (height - 130.0).max(80.0);
+                                let scale = (max_w / *width as f32)
+                                    .min(max_h / *image_height as f32)
+                                    .min(1.0);
+                                let size = Vec2::new(
+                                    (*width as f32 * scale).max(1.0),
+                                    (*image_height as f32 * scale).max(1.0),
+                                );
+                                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                                ui.painter().image(
+                                    texture,
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Could not decode this image")
+                                        .font(egui::FontId::proportional(11.5))
+                                        .color(theme.muted),
+                                );
+                            }
+                        }
+                        PreviewKind::Directory { entries, total } => {
+                            if entries.is_empty() {
+                                ui.label(
+                                    RichText::new("(empty folder)")
+                                        .font(egui::FontId::proportional(11.5))
+                                        .color(theme.muted),
+                                );
+                            }
+                            for entry in entries {
+                                ui.label(
+                                    RichText::new(entry.as_str())
+                                        .font(egui::FontId::monospace(11.0))
+                                        .color(theme.text),
+                                );
+                            }
+                            if *total > entries.len() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "… and {} more",
+                                        total.saturating_sub(entries.len())
+                                    ))
                                     .font(egui::FontId::proportional(10.5))
                                     .color(theme.faint),
-                            );
+                                );
+                            }
                         }
-                    }
-                    PreviewKind::Image {
-                        width,
-                        height: image_height,
-                    } => {
-                        if let Some(texture) = texture {
-                            let max_w = PREVIEW_WIDTH - 24.0;
-                            let max_h = (height - 130.0).max(80.0);
-                            let scale = (max_w / *width as f32)
-                                .min(max_h / *image_height as f32)
-                                .min(1.0);
-                            let size = Vec2::new(
-                                (*width as f32 * scale).max(1.0),
-                                (*image_height as f32 * scale).max(1.0),
-                            );
-                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                            ui.painter().image(
-                                texture,
-                                rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
+                        PreviewKind::Binary => {
                             ui.label(
-                                RichText::new("Could not decode this image")
+                                RichText::new("No text preview is available for this file type.")
                                     .font(egui::FontId::proportional(11.5))
                                     .color(theme.muted),
                             );
                         }
-                    }
-                    PreviewKind::Directory { entries, total } => {
-                        if entries.is_empty() {
-                            ui.label(
-                                RichText::new("(empty folder)")
-                                    .font(egui::FontId::proportional(11.5))
-                                    .color(theme.muted),
-                            );
-                        }
-                        for entry in entries {
-                            ui.label(
-                                RichText::new(entry.as_str())
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(theme.text),
-                            );
-                        }
-                        if *total > entries.len() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "… and {} more",
-                                    total.saturating_sub(entries.len())
-                                ))
-                                .font(egui::FontId::proportional(10.5))
-                                .color(theme.faint),
-                            );
-                        }
-                    }
-                    PreviewKind::Binary => {
-                        ui.label(
-                            RichText::new("No text preview is available for this file type.")
-                                .font(egui::FontId::proportional(11.5))
-                                .color(theme.muted),
-                        );
-                    }
-                });
+                    });
             });
         });
 }
@@ -6136,9 +6134,10 @@ fn hotkey_spec_main_key(spec: &str) -> Option<egui::Key> {
         "equal" | "=" => "Equal",
         _ => token,
     };
-    egui::Key::ALL.iter().copied().find(|key| {
-        key_token(*key).is_some_and(|name| name.eq_ignore_ascii_case(normalized))
-    })
+    egui::Key::ALL
+        .iter()
+        .copied()
+        .find(|key| key_token(*key).is_some_and(|name| name.eq_ignore_ascii_case(normalized)))
 }
 
 fn hotkey_guard_from_spec(spec: &str) -> Option<HotkeyGuard> {
@@ -6697,12 +6696,8 @@ mod tests {
         );
         if !cfg!(target_os = "macos") {
             assert_eq!(
-                format_recorded_hotkey_with_super(
-                    eframe::egui::Key::K,
-                    &Modifiers::NONE,
-                    true
-                )
-                .as_deref(),
+                format_recorded_hotkey_with_super(eframe::egui::Key::K, &Modifiers::NONE, true)
+                    .as_deref(),
                 Some("Super+K")
             );
         }

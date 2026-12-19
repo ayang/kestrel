@@ -206,10 +206,7 @@ impl ClipboardHistory {
 #[derive(Clone, Debug)]
 pub enum ClipEvent {
     Text(String),
-    Image {
-        file_name: String,
-        png: Vec<u8>,
-    },
+    Image { file_name: String, png: Vec<u8> },
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -231,9 +228,7 @@ fn sample_hash(bytes: &[u8]) -> u64 {
 fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba.to_vec())?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    image
-        .write_to(&mut cursor, image::ImageFormat::Png)
-        .ok()?;
+    image.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
     Some(cursor.into_inner())
 }
 
@@ -269,7 +264,8 @@ pub fn spawn_monitor(
                 if let Some(instance) = clipboard.as_mut() {
                     match instance.get_text() {
                         Ok(text) => {
-                            if !text.is_empty() && last_seen_text.as_deref() != Some(text.as_str()) {
+                            if !text.is_empty() && last_seen_text.as_deref() != Some(text.as_str())
+                            {
                                 last_seen_text = Some(text.clone());
                                 last_seen_image = None;
                                 let _ = tx.send(ClipEvent::Text(text));
@@ -378,7 +374,8 @@ pub fn store_image(file_name: &str, png: &[u8]) -> Result<PathBuf, String> {
         safe_name
     });
     if !path.exists() {
-        fs::write(&path, png).map_err(|error| format!("Could not save clipboard image: {error}"))?;
+        fs::write(&path, png)
+            .map_err(|error| format!("Could not save clipboard image: {error}"))?;
     }
     Ok(path)
 }
@@ -438,7 +435,10 @@ pub fn copy_files(
             .map(|path| {
                 format!(
                     "POSIX file \"{}\"",
-                    path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+                    path.display()
+                        .to_string()
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
                 )
             })
             .collect::<Vec<_>>()

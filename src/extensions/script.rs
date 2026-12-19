@@ -153,8 +153,8 @@ fn load_storage(path: &Path) -> serde_json::Value {
 }
 
 fn save_storage(path: &Path, value: &serde_json::Value) -> Result<(), String> {
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|error| format!("Cannot encode storage: {error}"))?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("Cannot encode storage: {error}"))?;
     if bytes.len() > MAX_STORAGE_BYTES {
         return Err(format!(
             "Extension storage exceeds {} KiB",
@@ -222,13 +222,9 @@ fn run_handler_with_dirs(
         serde_json::json!({})
     };
     let storage_json = serde_json::to_string(&storage).unwrap_or_else(|_| "{}".into());
-    let permissions_json = serde_json::to_string(
-        &permissions
-            .iter()
-            .cloned()
-            .collect::<Vec<String>>(),
-    )
-    .unwrap_or_else(|_| "[]".into());
+    let permissions_json =
+        serde_json::to_string(&permissions.iter().cloned().collect::<Vec<String>>())
+            .unwrap_or_else(|_| "[]".into());
 
     let context = serde_json::json!({
         "query": args,
@@ -511,8 +507,7 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         let url = format!("http://{addr}/ping");
-        let value: serde_json::Value =
-            serde_json::from_str(&host_fetch(&url, "{}", true)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&host_fetch(&url, "{}", true)).unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(value["status"], 200);
         assert_eq!(value["httpOk"], true);
@@ -592,11 +587,14 @@ function run(ctx) {{
         );
         let (extension, command) = test_extension(
             &dir,
-            vec!["filesystem.read".into(), "network".into(), "clipboard.write".into()],
+            vec![
+                "filesystem.read".into(),
+                "network".into(),
+                "clipboard.write".into(),
+            ],
             &script,
         );
-        let output =
-            run_handler_with_dirs(&extension, &command, "", "t", &data, &cache).unwrap();
+        let output = run_handler_with_dirs(&extension, &command, "", "t", &data, &cache).unwrap();
         assert_eq!(
             output.actions,
             vec![ActionSpec::Copy {

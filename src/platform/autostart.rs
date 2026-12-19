@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(not(windows))]
-use std::path::Path;
-#[cfg(not(windows))]
 use crate::platform::paths;
+#[cfg(not(windows))]
+use std::path::Path;
 
 #[cfg(windows)]
 const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -17,7 +17,8 @@ const WINDOWS_VALUE: &str = "Kestrel";
 const MACOS_LABEL: &str = "dev.kestrel.Kestrel";
 
 fn current_exe() -> Result<PathBuf, String> {
-    std::env::current_exe().map_err(|error| format!("Could not locate the Kestrel executable: {error}"))
+    std::env::current_exe()
+        .map_err(|error| format!("Could not locate the Kestrel executable: {error}"))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -136,7 +137,11 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn linux_desktop_entry(exe: &Path) -> String {
     // Desktop entry Exec uses quoting rules similar to shell words.
-    let quoted = exe.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    let quoted = exe
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\

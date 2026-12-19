@@ -183,13 +183,18 @@ impl Extension {
         if self.id.is_empty() {
             self.id = crate::util::slugify(&self.name);
             messages.push(format!("Missing extension id; using `{}`", self.id));
-        } else if !self.id.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
-        }) || self.id.starts_with('.')
+        } else if !self
+            .id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            || self.id.starts_with('.')
             || self.id.contains("..")
         {
             let safe = crate::util::slugify(&self.id);
-            messages.push(format!("Invalid extension id `{}`; using `{safe}`", self.id));
+            messages.push(format!(
+                "Invalid extension id `{}`; using `{safe}`",
+                self.id
+            ));
             self.id = safe;
         }
         self.name = self.name.trim().to_string();

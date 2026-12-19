@@ -553,7 +553,11 @@ fn localized_name_for_locale(names: &HashMap<String, String>) -> Option<String> 
     let raw = std::env::var("LC_ALL")
         .ok()
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|value| !value.is_empty()))
+        .or_else(|| {
+            std::env::var("LC_MESSAGES")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
         .or_else(|| std::env::var("LANG").ok().filter(|value| !value.is_empty()))?;
     let base = raw
         .split('.')
@@ -635,13 +639,7 @@ impl IconIndex {
                 continue;
             };
             for (path, root_rank) in paths {
-                collect_theme_icons(
-                    path,
-                    theme_rank,
-                    *root_rank,
-                    &mut by_name,
-                    0,
-                );
+                collect_theme_icons(path, theme_rank, *root_rank, &mut by_name, 0);
             }
         }
         for (root_rank, root) in pixmap_roots.iter().enumerate() {
@@ -651,12 +649,7 @@ impl IconIndex {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
-                    add_icon_candidate(
-                        &path,
-                        ordered.len(),
-                        root_rank,
-                        &mut by_name,
-                    );
+                    add_icon_candidate(&path, ordered.len(), root_rank, &mut by_name);
                 }
             }
         }
@@ -782,9 +775,12 @@ fn add_icon_candidate(
     };
     let stem_lower = stem.to_lowercase();
     let symbolic = stem_lower.ends_with("-symbolic")
-        || path
-            .components()
-            .any(|component| component.as_os_str().to_string_lossy().eq_ignore_ascii_case("symbolic"));
+        || path.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("symbolic")
+        });
     let size = icon_size_from_path(path);
     let candidate = IconCandidate {
         path: path.to_path_buf(),
@@ -795,10 +791,7 @@ fn add_icon_candidate(
         size,
     };
     let insert = |name: String, by_name: &mut HashMap<String, Vec<IconCandidate>>| {
-        by_name
-            .entry(name)
-            .or_default()
-            .push(candidate.clone());
+        by_name.entry(name).or_default().push(candidate.clone());
     };
     insert(stem_lower.clone(), by_name);
     if let Some(base) = stem_lower.strip_suffix("-symbolic") {
@@ -863,7 +856,11 @@ fn preferred_icon_themes() -> Vec<String> {
     let mut themes = Vec::new();
     let mut push = |theme: &str| {
         let theme = theme.trim().trim_matches('"').trim_matches('\'').trim();
-        if !theme.is_empty() && !themes.iter().any(|item: &String| item.eq_ignore_ascii_case(theme)) {
+        if !theme.is_empty()
+            && !themes
+                .iter()
+                .any(|item: &String| item.eq_ignore_ascii_case(theme))
+        {
             themes.push(theme.to_string());
         }
     };
@@ -932,7 +929,9 @@ fn icon_index() -> Arc<IconIndex> {
     }
     let key = format!("{themes:?}|{theme_roots:?}");
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((cached_key, index)) = guard.as_ref() {
         if cached_key == &key {
             return index.clone();
@@ -996,8 +995,8 @@ fn rasterize_svg_icon(svg: &Path) -> Option<PathBuf> {
     let _ = fs::remove_file(&cache_path);
     let svg_os = svg.as_os_str();
     let out_os = cache_path.as_os_str();
-    let rsvg = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/bin/rsvg-convert"));
+    let rsvg =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/rsvg-convert"));
     let mut rsvg_commands: Vec<PathBuf> = Vec::new();
     if let Some(path) = rsvg {
         rsvg_commands.push(path);
@@ -1012,7 +1011,10 @@ fn rasterize_svg_icon(svg: &Path) -> Option<PathBuf> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        if valid_icon_png(&cache_path, status.ok().is_some_and(|status| status.success())) {
+        if valid_icon_png(
+            &cache_path,
+            status.ok().is_some_and(|status| status.success()),
+        ) {
             return Some(cache_path);
         }
     }
@@ -1056,7 +1058,10 @@ fn rasterize_svg_icon(svg: &Path) -> Option<PathBuf> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        if valid_icon_png(&cache_path, status.ok().is_some_and(|status| status.success())) {
+        if valid_icon_png(
+            &cache_path,
+            status.ok().is_some_and(|status| status.success()),
+        ) {
             return Some(cache_path);
         }
     }
@@ -1228,11 +1233,8 @@ fn macos_app_entry(path: &Path) -> Option<AppEntry> {
     let fallback_name = path.file_stem().and_then(|stem| stem.to_str())?;
     let metadata = macos_app_metadata(path, fallback_name);
     let name = metadata.display_name;
-    let search = format!(
-        "{fallback_name} {name} {}",
-        metadata.search_extra.join(" ")
-    )
-    .to_lowercase();
+    let search =
+        format!("{fallback_name} {name} {}", metadata.search_extra.join(" ")).to_lowercase();
     let id = format!("app:{}", path.display());
     let icon_path = macos_app_icon(path);
     Some(AppEntry {
@@ -1317,11 +1319,7 @@ fn macos_app_metadata(app_path: &Path, fallback_name: &str) -> MacAppMetadata {
                     display_name = name.clone();
                     search_extra.push(name);
                 }
-                for key in [
-                    "CFBundleName",
-                    "CFBundleExecutable",
-                    "CFBundleIdentifier",
-                ] {
+                for key in ["CFBundleName", "CFBundleExecutable", "CFBundleIdentifier"] {
                     if let Some(value) = get(key) {
                         search_extra.push(value);
                     }
@@ -1375,13 +1373,12 @@ fn macos_app_icon(app_path: &Path) -> Option<PathBuf> {
     if let Ok(info_bytes) = fs::read(app_path.join("Contents").join("Info.plist")) {
         if let Ok(info) = plist::Value::from_reader(std::io::Cursor::new(info_bytes)) {
             if let Some(dict) = info.as_dictionary() {
-                if let Some(icon) = dict.get("CFBundleIconFile").and_then(|value| value.as_string())
+                if let Some(icon) = dict
+                    .get("CFBundleIconFile")
+                    .and_then(|value| value.as_string())
                 {
                     let icon = icon.trim();
-                    let candidates = [
-                        resources.join(icon),
-                        resources.join(format!("{icon}.icns")),
-                    ];
+                    let candidates = [resources.join(icon), resources.join(format!("{icon}.icns"))];
                     icns = candidates.into_iter().find(|candidate| candidate.is_file());
                 }
             }
@@ -1389,14 +1386,11 @@ fn macos_app_icon(app_path: &Path) -> Option<PathBuf> {
     }
     if icns.is_none() {
         if let Ok(read_dir) = fs::read_dir(&resources) {
-            icns = read_dir
-                .flatten()
-                .map(|entry| entry.path())
-                .find(|path| {
-                    path.extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"))
-                });
+            icns = read_dir.flatten().map(|entry| entry.path()).find(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"))
+            });
         }
     }
     let icns = icns?;
@@ -1405,7 +1399,10 @@ fn macos_app_icon(app_path: &Path) -> Option<PathBuf> {
     std::hash::Hash::hash(&source_name, &mut hash);
     let cache_path = crate::platform::paths::cache_dir()
         .join("app-icons")
-        .join(format!("macos-{:016x}.png", std::hash::Hasher::finish(&hash)));
+        .join(format!(
+            "macos-{:016x}.png",
+            std::hash::Hasher::finish(&hash)
+        ));
     if cache_path.is_file() {
         return Some(cache_path);
     }
@@ -1453,9 +1450,12 @@ pub(crate) fn extract_png_from_icns(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut offset = 8;
     while offset + 8 <= end {
         let tag = &bytes[offset..offset + 4];
-        let length =
-            u32::from_be_bytes([bytes[offset + 4], bytes[offset + 5], bytes[offset + 6], bytes[offset + 7]])
-                as usize;
+        let length = u32::from_be_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
         if length < 8 || offset + length > end {
             break;
         }
@@ -1835,12 +1835,7 @@ fn extract_lnk_hints(bytes: &[u8]) -> Vec<String> {
                     .to_string()
             } else if let Some(before) = lower.split_once(".exe").map(|(before, _)| before) {
                 let trimmed = before.replace('\\', "/");
-                trimmed
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
+                trimmed.rsplit('/').next().unwrap_or("").trim().to_string()
             } else {
                 continue;
             };
@@ -2106,11 +2101,26 @@ mod tests {
 
     #[test]
     fn icon_size_parsing_handles_scaled_directories() {
-        assert_eq!(icon_size_from_path(Path::new("/icons/Yaru/256x256/apps/a.png")), 256);
-        assert_eq!(icon_size_from_path(Path::new("/icons/Yaru/128x128@2/apps/a.png")), 256);
-        assert_eq!(icon_size_from_path(Path::new("/icons/Yaru/16x16@2x/apps/a.png")), 32);
-        assert_eq!(icon_size_from_path(Path::new("/icons/hicolor/scalable/apps/a.svg")), 256);
-        assert_eq!(strip_icon_extension("org.gnome.Terminal.svg"), "org.gnome.Terminal");
+        assert_eq!(
+            icon_size_from_path(Path::new("/icons/Yaru/256x256/apps/a.png")),
+            256
+        );
+        assert_eq!(
+            icon_size_from_path(Path::new("/icons/Yaru/128x128@2/apps/a.png")),
+            256
+        );
+        assert_eq!(
+            icon_size_from_path(Path::new("/icons/Yaru/16x16@2x/apps/a.png")),
+            32
+        );
+        assert_eq!(
+            icon_size_from_path(Path::new("/icons/hicolor/scalable/apps/a.svg")),
+            256
+        );
+        assert_eq!(
+            strip_icon_extension("org.gnome.Terminal.svg"),
+            "org.gnome.Terminal"
+        );
     }
 
     #[test]
@@ -2124,7 +2134,9 @@ mod tests {
     #[test]
     fn icns_extracts_largest_preferred_png_chunk() {
         let small = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
-        let large = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9, 9, 9, 9, 9];
+        let large = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 9, 9, 9, 9, 9,
+        ];
         let mut chunks = Vec::new();
         for (tag, data) in [(b"ic07", &small[..]), (b"ic08", &large[..])] {
             chunks.extend_from_slice(tag);
