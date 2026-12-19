@@ -82,7 +82,7 @@ pub fn run(args: &[String]) -> Option<i32> {
 fn cmd_search(args: &[String]) -> i32 {
     let query = args.join(" ");
     let config = Config::load();
-    let apps = apps::scan_applications();
+    let apps = apps::scan_applications(&config.app_dirs);
     let usage = UsageStore::load();
     let clipboard = crate::platform::clipboard::ClipboardHistory::load();
     let files = FileIndex::load_cache().unwrap_or_default();
@@ -377,7 +377,8 @@ fn cmd_run_extension(args: &[String]) -> i32 {
     let outcome = engine::run_command(&extension, &command, &query, &keyword);
     let mut errors = outcome.errors.clone();
     if !dry_run && errors.is_empty() {
-        let apps = apps::scan_applications();
+        let config = Config::load();
+        let apps = apps::scan_applications(&config.app_dirs);
         for effect in &outcome.effects {
             if let Err(error) = apply_effect(effect, &apps) {
                 errors.push(error);
@@ -426,7 +427,7 @@ fn cmd_doctor() -> i32 {
                 .unwrap_or_else(|| "not found".into())
         );
     }
-    let app_list = apps::scan_applications();
+    let app_list = apps::scan_applications(&config.app_dirs);
     println!("applications: {}", app_list.len());
     let manager = ExtensionManager::load();
     println!(

@@ -7,10 +7,10 @@
 use crate::config::{Alias, Config, Favorite, ShortcutAction, Snippet};
 use crate::extensions::model::percent_encode;
 use crate::extensions::{ExtensionManager, ExtensionQuery, InputMode};
-use crate::fileindex::{display_path, FileIndex};
+use crate::fileindex::{display_path, FileEntry, FileIndex};
 use crate::fuzzy;
 use crate::model::{Action, ItemKind, LaunchSpec, LauncherItem, SettingsTab, SystemCommand};
-use crate::platform::apps::AppEntry;
+use crate::platform::apps::{self, AppEntry};
 use crate::platform::clipboard::{ClipKind, ClipboardHistory};
 use crate::usage::UsageStore;
 use crate::util::{expand_tilde, human_age, truncate_chars};
@@ -208,31 +208,35 @@ fn compose_core_search(
         return empty_query_results(config, apps, usage);
     }
 
-    // Explicit shell command box.
+    // Explicit command-line / terminal box.
     if let Some(command) = trimmed.strip_prefix('>') {
         let command = command.trim();
         if command.is_empty() {
+            let item = LauncherItem::new(
+                "shell:terminal",
+                "Open terminal",
+                "Press Enter to open a terminal",
+                ItemKind::Command,
+                Action::RunShell(String::new()),
+            )
+            .with_badge("TERM");
             return CoreSearchResult {
-                items: vec![info_item(
-                    "shell:empty",
-                    "Run a shell command",
-                    "Type a command after >",
-                )],
-                section: "Shell".into(),
+                items: vec![item],
+                section: "Terminal".into(),
             };
         }
         let item = LauncherItem::new(
             "shell:command",
-            format!("Run in shell: {}", truncate_title(command, 64)),
-            "Press Enter to run this command with your default shell",
+            format!("Run in terminal: {}", truncate_title(command, 64)),
+            "Press Enter to open a terminal and run this command",
             ItemKind::Command,
             Action::RunShell(command.to_string()),
         )
-        .with_badge("SHELL")
+        .with_badge("TERM")
         .with_copy_text(command.to_string());
         return CoreSearchResult {
             items: vec![item],
-            section: "Shell".into(),
+            section: "Terminal".into(),
         };
     }
 
@@ -1001,6 +1005,27 @@ fn normal_results(
     }
 }
 
+/// Build an application-styled item when a file-index entry is a portable app
+/// (Linux `.AppImage`, Windows `.exe`, macOS `.app`).
+fn file_app_item(entry: &FileEntry, score: f32) -> Option<LauncherItem> {
+    let app = apps::file_app_entry(&entry.path, entry.is_dir)?;
+    let mut item = LauncherItem::new(
+        app.id.clone(),
+        app.name.clone(),
+        display_path(&app.path),
+        ItemKind::Application,
+        app.action(),
+    )
+    .with_badge("APP")
+    .with_path(app.path.clone())
+    .with_copy_text(app.path.display().to_string());
+    item.score = score;
+    if let Some(icon) = app.icon() {
+        item.icon_path = Some(icon.to_path_buf());
+    }
+    Some(item)
+}
+
 fn normal_file_items(
     query_lower: &str,
     config: &Config,
@@ -1012,6 +1037,13 @@ fn normal_file_items(
         .search(query_lower, limit)
         .into_iter()
         .map(|(score, entry)| {
+            let base_score = score * 0.92 - 0.4;
+            if let Some(mut item) = file_app_item(entry, base_score) {
+                if config.usage_ranking {
+                    item.score += usage.boost(&item.id);
+                }
+                return item;
+            }
             let id = format!("file:{}", entry.path.display());
             let title = entry
                 .path
@@ -1033,7 +1065,7 @@ fn normal_file_items(
             )
             .with_path(entry.path.clone())
             .with_copy_text(entry.path.display().to_string());
-            item.score = score * 0.92 - 0.4;
+            item.score = base_score;
             if config.usage_ranking {
                 item.score += usage.boost(&item.id);
             }
@@ -1090,6 +1122,12 @@ fn file_results(
     let query_lower = query.to_lowercase();
     let mut items = Vec::new();
     for (score, entry) in files.search(&query_lower, config.max_results) {
+        if !reveal {
+            if let Some(item) = file_app_item(entry, score) {
+                items.push(item);
+                continue;
+            }
+        }
         let title = entry
             .path
             .file_name()
@@ -1635,6 +1673,72 @@ mod tests {
         assert!(result.items.len() >= 2);
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn file_search_treats_appimage_as_application() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-file-appimage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("Demo.AppImage");
+        std::fs::write(&app, b"#!/bin/sh\n").unwrap();
+        let mut permissions = std::fs::metadata(&app).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&app, permissions).unwrap();
+        let files = FileIndex {
+            entries: vec![FileEntry {
+                path: app.clone(),
+                name_lower: "demo.appimage".into(),
+                rel_lower: "demo.appimage".into(),
+                pinyin_lower: String::new(),
+                is_dir: false,
+                size: 12,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        };
+        let config = Config::default();
+        let result = core_search(
+            "demo",
+            &config,
+            &[],
+            &files,
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        let item = result
+            .items
+            .iter()
+            .find(|item| item.kind == ItemKind::Application)
+            .expect("file search should surface the AppImage as an application");
+        assert_eq!(item.badge.as_deref(), Some("APP"));
+        match &item.action {
+            Action::Launch(spec) => assert_eq!(PathBuf::from(&spec.program), app),
+            other => panic!("expected Launch action, got {other:?}"),
+        }
+        // Explicit `find` still reveals the file instead of launching it.
+        let find = core_search(
+            "find demo",
+            &config,
+            &[],
+            &files,
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert!(matches!(find.items[0].action, Action::Reveal(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn open_and_find_use_file_index() {
         let config = Config::default();
@@ -1659,6 +1763,38 @@ mod tests {
             &[],
         );
         assert!(matches!(result.items[0].action, Action::Reveal(_)));
+    }
+
+    #[test]
+    fn shell_prefix_opens_terminal() {
+        let config = Config::default();
+        let empty = core_search(
+            ">",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(empty.section, "Terminal");
+        assert!(
+            matches!(&empty.items[0].action, Action::RunShell(command) if command.is_empty()),
+            "empty > should open an interactive terminal"
+        );
+        let result = core_search(
+            "> ping example.com",
+            &config,
+            &[],
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.section, "Terminal");
+        assert!(
+            matches!(&result.items[0].action, Action::RunShell(command) if command == "ping example.com")
+        );
     }
 
     #[test]

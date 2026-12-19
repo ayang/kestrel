@@ -76,6 +76,8 @@
 - 启动程序（Launch）
 - 扩展命令（Extension）
 
+与 `>` 前缀一致，Shell 别名/收藏会在外部终端中运行命令；可用 设置 › General 的 `Command line` 配置终端程序（`terminal`）和 shell（`shell`，留空时使用 `$SHELL`，再回退 `/bin/sh`）。
+
 `{query}` 会替换为关键字后输入的文本；URL 目标中 `{query}` 会做百分号编码。
 
 配置位于 `config/config.json` 的 `aliases` 数组，例如：

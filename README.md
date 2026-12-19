@@ -8,7 +8,7 @@
 
 ## 亮点
 
-- **搜索与启动**：应用/文件搜索（中文拼音首字母匹配、应用别名与真实图标）、后台增量文件索引、内联计算器/单位换算/日期/颜色/Base64/SHA-256、网页搜索、收藏与别名、动作菜单和快速预览。
+- **搜索与启动**：应用/文件搜索（中文拼音首字母匹配、应用别名与真实图标）、AppImage 与便携软件目录扫描、后台增量文件索引、内联计算器/单位换算/日期/颜色/Base64/SHA-256、网页搜索、收藏与别名、动作菜单和快速预览。
 - **扩展引擎**：一个扩展可含多个命令；声明式动作或内嵌 QuickJS JavaScript；命令与参数支持搜索框内联虚影补全，`Tab` 接受/循环；脚本在权限约束下可使用受控文件读取、HTTP 请求和持久化存储。内置 DeepSeek、ChatGPT、豆包、千问、WorkBuddy AI、DeepSeek Harness（dsh）预设，也支持自定义和 AI 生成。
 - **原生桌面体验**：无边框浮层、紧凑搜索窗、深色/浅色主题与六种强调色、系统 UI/CJK 字体、圆角矢量图标；Linux（StatusNotifierItem）与 Windows（Win32 通知区域）托盘图标；Wayland XDG `GlobalShortcuts` portal 热键。
 - **隐私优先**：默认不记录剪贴板；没有遥测、账号或后台网络请求；只有用户主动触发的网页搜索和已授权扩展命令会访问外部资源。
@@ -60,16 +60,21 @@ cargo build --release
 
 | 功能 | 使用方式 | 说明 |
 | --- | --- | --- |
-| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop`，Windows 扫描开始菜单/任务栏/桌面/WindowsApps 与 `.lnk/.url/.exe` 并通过 Shell 提取图标，macOS 扫描 `.app`；支持本地化名称、可执行文件别名和中文拼音首字母匹配。 |
-| 文件搜索 | 直接输入，或 `open <名称>`、`find <名称>` | 后台索引可配置根目录/深度/数量上限；跳过隐藏目录、符号链接和常见构建目录；索引就绪后通过文件系统监听增量更新；支持中文文件名拼音首字母匹配。 |
+| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop` 并扫描 `.AppImage`/可执行便携应用，Windows 扫描开始菜单/任务栏/桌面/WindowsApps 与 `.lnk/.url/.exe` 并通过 Shell 提取图标，macOS 扫描 `.app`；可额外添加应用目录，支持本地化名称、可执行文件别名和中文拼音首字母匹配。 |
+| 文件搜索 | 直接输入，或 `open <名称>`、`find <名称>` | 后台索引可配置根目录/深度/数量上限；跳过隐藏目录、符号链接和常见构建目录；索引就绪后通过文件系统监听增量更新；支持中文文件名拼音首字母匹配。文件搜索范围内的 `.AppImage`（Linux）、`.exe`（Windows）和 `.app`（macOS）会以应用形式显示并可直接启动；`find` 仍只定位文件。 |
 | 计算器与内联工具 | `2+3*4`、`10 km to mi`、`days until 2027-01-01`、`#ff8800`、`base64 encode hello`、`sha256 hello` | 递归下降解析器、单位换算、日期/Unix 时间戳、颜色、Base64、SHA-256；纯本地计算。语法见 [内联工具与补全](docs/TOOLS.md)。 |
 | 自动补全 | 输入小工具语法、别名关键字、扩展命令/参数前缀 | 搜索框内以淡色虚影 + 小 `Tab` 键帽显示，不占用结果列表；`Tab` 接受并在候选间循环。 |
 | 网页搜索 | `g`、`ddg`、`w`、`gh`、`yt` 后接查询 | 可在 `config.json` 中自定义；无本地结果时可选显示回退搜索。 |
 | 剪贴板历史 | `clip`（别名 `cb`、`clipboard`）或 `Ctrl+Shift+V` | 默认关闭，可保存文本/图片/文件列表，限制条数和保留天数；可选自动粘贴。详见 [剪贴板手册](docs/CLIPBOARD.md)。 |
 | 收藏、别名、动作菜单与预览 | `Ctrl+K` 动作菜单、`Ctrl+P` 预览 | 固定收藏、配置别名与 `{query}` 模板；动作菜单可打开/定位/复制/收藏/预览；预览有界读取文本、图片、目录和元数据。 |
-| 系统命令 | `lock`、`sleep`、`emptytrash`、`reindex`、`reload`、`quit` | 调用平台工具；`>` 前缀执行用户明确输入的 shell 命令。 |
+| 系统命令与终端 | `lock`、`sleep`、`emptytrash`、`reindex`、`reload`、`quit`；`>` 打开终端、`> ping example.com` 运行命令 | 调用平台工具；`>` 命令使用外部终端（可自动检测或配置），命令结束后保留交互式 shell。 |
 | 扩展 | 输入扩展命令关键字 | 多命令、声明式动作或内嵌 JavaScript、`completions` 参数建议、权限校验、预设与 AI 生成；见 [扩展文档](docs/EXTENSIONS.md)。 |
 | 桌面集成 | `Esc`、`Alt+Space`、托盘图标、`kestrel --show` | 紧凑窗口、隐藏到托盘/任务栏、失去焦点隐藏、全局热键、随系统启动、主题/强调色/透明度；Windows 使用原生通知区域图标，Linux 使用 StatusNotifierItem。 |
+
+### 便携应用与命令行
+
+- **AppImage / 绿色软件**：在设置 › Files › `Portable apps & AppImage` 中添加扫描目录（或 `config.json` 的 `app_dirs`）；默认还会扫描 `~/Applications`、`~/AppImages`、`~/Apps`。Linux 识别 `.AppImage` 与可执行文件（忽略动态库，深度与数量有上限），Windows 识别 `.exe`/`.lnk`/`.url`，macOS 识别 `.app`；`KESTREL_EXTRA_APP_DIRS` 环境变量也支持额外目录（平台路径分隔符）。此外，文件搜索范围内发现的 `.AppImage` / `.exe` / `.app` 也会自动作为应用结果启动。
+- **命令行程序**：在搜索框输入 `>` 打开终端，或输入 `> ping example.com` 在终端中运行命令；命令结束后会保留交互式 shell。默认自动检测系统终端（Linux 优先 `$TERMINAL` 与常见模拟器，Windows 优先 Windows Terminal / `cmd`，macOS 使用 `Terminal`），可在 设置 › General › `Command line` 或 `config.json` 的 `terminal` 指定外部终端程序；shell 优先级为 设置/`config.json` 的 `shell` → `$SHELL`（当前用户登录 shell，例如 zsh）→ `/bin/sh`（Windows 为 `shell` → `%COMSPEC%` → `cmd.exe`）。Kestrel 不内置终端模拟器。
 
 ## 扩展（Extensions）
 

@@ -39,11 +39,82 @@ impl AppEntry {
     }
 }
 
-/// Return the installed applications for the current platform.
-pub fn scan_applications() -> Vec<AppEntry> {
+const MAX_EXTRA_APP_ENTRIES: usize = 2_000;
+#[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
+const MAX_SCANNED_APP_ENTRIES: usize = 20_000;
+const MAX_APP_DIRS: usize = 100;
+
+/// Normalize a user-supplied application folder. Relative paths are resolved
+/// against the home directory so launcher working directories do not matter.
+fn normalize_app_dir(input: &str) -> PathBuf {
+    let expanded = crate::util::expand_tilde(input.trim());
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        crate::platform::paths::home_dir().join(expanded)
+    }
+}
+
+fn default_portable_dirs() -> Vec<PathBuf> {
+    let home = crate::platform::paths::home_dir();
+    let mut dirs = Vec::new();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        dirs.push(home.join("Applications"));
+        dirs.push(home.join("AppImages"));
+        dirs.push(home.join("Apps"));
+    }
+    #[cfg(windows)]
+    {
+        dirs.push(home.join("Apps"));
+        dirs.push(home.join("Applications"));
+    }
+    dirs
+}
+
+/// Combine default portable-app folders with configured folders and the
+/// `KESTREL_EXTRA_APP_DIRS` environment override (platform path separator).
+fn portable_app_dirs(extra_dirs: &[String]) -> Vec<PathBuf> {
+    let mut dirs = default_portable_dirs();
+    let mut seen: HashSet<PathBuf> = dirs.iter().cloned().collect();
+    let mut push = |dir: PathBuf| {
+        if dirs.len() >= MAX_APP_DIRS {
+            return;
+        }
+        if seen.insert(dir.clone()) {
+            dirs.push(dir);
+        }
+    };
+    for dir in extra_dirs {
+        if dir.trim().is_empty() {
+            continue;
+        }
+        push(normalize_app_dir(dir));
+    }
+    if let Some(env_dirs) = std::env::var_os("KESTREL_EXTRA_APP_DIRS") {
+        for dir in std::env::split_paths(&env_dirs) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            push(normalize_app_dir(&dir.to_string_lossy()));
+        }
+    }
+    dirs
+}
+
+/// Return the installed applications for the current platform, including
+/// AppImages, portable executables and `KESTREL_EXTRA_APP_DIRS` folders.
+pub fn scan_applications(extra_dirs: &[String]) -> Vec<AppEntry> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut entries = scan_linux_desktop_entries();
+        let mut budget = MAX_EXTRA_APP_ENTRIES;
+        for dir in portable_app_dirs(extra_dirs) {
+            if budget == 0 {
+                break;
+            }
+            collect_linux_portable(&dir, 3, &mut entries, &mut budget);
+        }
         entries.sort_by(|a, b| {
             a.name_lower
                 .cmp(&b.name_lower)
@@ -54,7 +125,7 @@ pub fn scan_applications() -> Vec<AppEntry> {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut entries = scan_macos_applications();
+        let mut entries = scan_macos_applications(extra_dirs);
         entries.sort_by(|a, b| {
             a.name_lower
                 .cmp(&b.name_lower)
@@ -65,7 +136,7 @@ pub fn scan_applications() -> Vec<AppEntry> {
     }
     #[cfg(windows)]
     {
-        let mut entries = scan_windows_applications();
+        let mut entries = scan_windows_applications(extra_dirs);
         entries.sort_by(|a, b| {
             a.name_lower
                 .cmp(&b.name_lower)
@@ -123,6 +194,197 @@ fn scan_linux_desktop_entries() -> Vec<AppEntry> {
         }
     }
     entries
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .ok()
+        .is_some_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_shared_library_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".so") || lower.contains(".so.") {
+        return true;
+    }
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("dylib" | "a" | "o" | "pyc" | "class" | "jar")
+    )
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn adjacent_portable_icon(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    for extension in ["png", "svg", "xpm", "jpg", "jpeg"] {
+        let candidate = parent.join(format!("{stem}.{extension}"));
+        if candidate.is_file() {
+            if let Some(icon) = resolve_icon_file(candidate.to_string_lossy().as_ref()) {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
+/// Build an application entry for a Linux portable binary/AppImage.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_portable_entry(path: &Path, is_appimage: bool) -> Option<AppEntry> {
+    let file_name = path.file_name()?.to_str()?;
+    if file_name.starts_with('.') {
+        return None;
+    }
+    let display_name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(file_name)
+        .to_string();
+    let parent_name = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut search = format!("{display_name} {file_name} {parent_name}");
+    if is_appimage {
+        search.push_str(" appimage");
+    }
+    let search = search.to_lowercase();
+    let icon_path = adjacent_portable_icon(path);
+    Some(AppEntry {
+        id: format!("app:{}", path.display()),
+        name_lower: display_name.to_lowercase(),
+        pinyin_lower: crate::pinyin::initials_lower(&search),
+        search_lower: search,
+        name: display_name,
+        path: path.to_path_buf(),
+        launch: Some(LaunchSpec {
+            program: path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            cwd: path.parent().map(Path::to_path_buf),
+        }),
+        keywords: if is_appimage {
+            "appimage".into()
+        } else {
+            String::new()
+        },
+        icon_path,
+    })
+}
+
+/// Return an application entry when a file-index path is a portable app that
+/// should behave like a scanned application rather than a generic file.
+pub fn file_app_entry(path: &Path, is_dir: bool) -> Option<AppEntry> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if is_dir {
+            return None;
+        }
+        let is_appimage = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"));
+        if !is_appimage || !is_executable_file(path) {
+            return None;
+        }
+        linux_portable_entry(path, true)
+    }
+    #[cfg(windows)]
+    {
+        if is_dir {
+            return None;
+        }
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("exe") | Some("lnk") | Some("url")) {
+            return None;
+        }
+        windows_entry_for_path(path, ext.as_deref().unwrap_or(""))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !is_dir
+            || !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return None;
+        }
+        macos_app_entry(path)
+    }
+}
+
+/// Scan a configured/default portable-app folder. Only `.AppImage`/executable
+/// files and desktop entries are considered; symlinks and hidden items are
+/// skipped and the recursion depth/entry count is bounded.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn collect_linux_portable(dir: &Path, depth: u8, out: &mut Vec<AppEntry>, budget: &mut usize) {
+    if depth == 0 || *budget == 0 {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name_text = file_name.to_string_lossy().into_owned();
+        if file_name_text.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_linux_portable(&path, depth - 1, out, budget);
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        if extension.as_deref() == Some("desktop") {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Some(entry) = parse_desktop_entry(&text, &path) {
+                    *budget = (*budget).saturating_sub(1);
+                    out.push(entry);
+                }
+            }
+            continue;
+        }
+        let is_appimage = extension.as_deref() == Some("appimage");
+        if is_appimage {
+            if !is_executable_file(&path) {
+                continue;
+            }
+        } else if !is_executable_file(&path) || is_shared_library_name(&file_name_text) {
+            continue;
+        }
+        if let Some(entry) = linux_portable_entry(&path, is_appimage) {
+            out.push(entry);
+            *budget = (*budget).saturating_sub(1);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -936,39 +1198,74 @@ fn strip_field_codes(token: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-fn scan_macos_applications() -> Vec<AppEntry> {
+fn scan_macos_applications(extra_dirs: &[String]) -> Vec<AppEntry> {
     let mut roots = vec![
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
         PathBuf::from("/System/Applications/Utilities"),
         crate::platform::paths::home_dir().join("Applications"),
     ];
-    if let Ok(extra) = std::env::var("KESTREL_EXTRA_APP_DIRS") {
-        roots.extend(
-            extra
-                .split(':')
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-        );
+    for dir in portable_app_dirs(extra_dirs) {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
     }
     let mut entries = Vec::new();
+    let mut budget = MAX_SCANNED_APP_ENTRIES;
     for root in roots {
-        scan_macos_dir(&root, 2, &mut entries);
+        if budget == 0 {
+            break;
+        }
+        scan_macos_dir(&root, 2, &mut entries, &mut budget);
     }
     entries
 }
 
 #[cfg(target_os = "macos")]
-fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
-    if depth == 0 {
+fn macos_app_entry(path: &Path) -> Option<AppEntry> {
+    let fallback_name = path.file_stem().and_then(|stem| stem.to_str())?;
+    let metadata = macos_app_metadata(path, fallback_name);
+    let name = metadata.display_name;
+    let search = format!(
+        "{fallback_name} {name} {}",
+        metadata.search_extra.join(" ")
+    )
+    .to_lowercase();
+    let id = format!("app:{}", path.display());
+    let icon_path = macos_app_icon(path);
+    Some(AppEntry {
+        id,
+        name_lower: name.to_lowercase(),
+        pinyin_lower: crate::pinyin::initials_lower(&search),
+        search_lower: search,
+        name,
+        path: path.to_path_buf(),
+        launch: None,
+        keywords: String::new(),
+        icon_path,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>, budget: &mut usize) {
+    if depth == 0 || *budget == 0 {
         return;
     }
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
     for entry in read_dir.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let is_dir = file_type.is_dir();
         if !is_dir {
             continue;
         }
@@ -977,30 +1274,12 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
         if is_app {
-            if let Some(fallback_name) = path.file_stem().and_then(|stem| stem.to_str()) {
-                let metadata = macos_app_metadata(&path, fallback_name);
-                let name = metadata.display_name;
-                let search = format!(
-                    "{fallback_name} {name} {}",
-                    metadata.search_extra.join(" ")
-                )
-                .to_lowercase();
-                let id = format!("app:{}", path.display());
-                let icon_path = macos_app_icon(&path);
-                out.push(AppEntry {
-                    id,
-                    name_lower: name.to_lowercase(),
-                    pinyin_lower: crate::pinyin::initials_lower(&search),
-                    search_lower: search,
-                    name,
-                    path,
-                    launch: None,
-                    keywords: String::new(),
-                    icon_path,
-                });
+            if let Some(entry) = macos_app_entry(&path) {
+                out.push(entry);
+                *budget = (*budget).saturating_sub(1);
             }
         } else {
-            scan_macos_dir(&path, depth - 1, out);
+            scan_macos_dir(&path, depth - 1, out, budget);
         }
     }
 }
@@ -1202,7 +1481,7 @@ pub(crate) fn extract_png_from_icns(bytes: &[u8]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn scan_windows_applications() -> Vec<AppEntry> {
+fn scan_windows_applications(extra_dirs: &[String]) -> Vec<AppEntry> {
     let mut roots: Vec<(PathBuf, u8)> = Vec::new();
     if let Some(program_data) = std::env::var_os("ProgramData") {
         roots.push((
@@ -1254,8 +1533,19 @@ fn scan_windows_applications() -> Vec<AppEntry> {
         }
     }
     let mut entries = Vec::new();
+    let mut budget = MAX_SCANNED_APP_ENTRIES;
     for (root, depth) in roots {
-        derive_windows_entries(&root, depth, &mut entries);
+        if budget == 0 {
+            break;
+        }
+        derive_windows_entries(&root, depth, &mut entries, &mut budget);
+    }
+    let mut extra_budget = MAX_EXTRA_APP_ENTRIES;
+    for root in portable_app_dirs(extra_dirs) {
+        if extra_budget == 0 {
+            break;
+        }
+        derive_windows_entries(&root, 3, &mut entries, &mut extra_budget);
     }
     // Many Start Menu entries are shortcuts with the same target/name. Keep the
     // first occurrence by lowercase name to avoid a noisy list.
@@ -1300,20 +1590,81 @@ fn scan_windows_applications() -> Vec<AppEntry> {
 }
 
 #[cfg(windows)]
-fn derive_windows_entries(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
-    if depth == 0 {
+fn windows_entry_for_path(path: &Path, ext: &str) -> Option<AppEntry> {
+    let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+    let lower = stem.to_ascii_lowercase();
+    if lower.contains("uninstall") || lower.contains("readme") {
+        return None;
+    }
+    let name = stem.to_string();
+    let launch = Some(LaunchSpec {
+        program: path.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        cwd: path.parent().map(Path::to_path_buf),
+    });
+    let parent_name = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut search = format!("{name} {name} {parent_name}");
+    // Windows' shell search knows shortcuts by their target executable's
+    // name as well as the localized shortcut label (for example a Chinese
+    // `微信.lnk` pointing at `WeChat.exe` is found by typing `wechat`).
+    // Extract target executable hints from the shortcut payload so our
+    // index does the same.
+    if ext == "lnk" {
+        if let Ok(bytes) = fs::read(path) {
+            for hint in extract_lnk_hints(&bytes) {
+                search.push(' ');
+                search.push_str(&hint);
+            }
+        }
+    } else if ext == "url" {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                if let Some(url) = line.strip_prefix("URL=") {
+                    search.push(' ');
+                    search.push_str(url.trim());
+                }
+            }
+        }
+    }
+    let search = search.to_lowercase();
+    Some(AppEntry {
+        id: format!("app:{}", path.display()),
+        name_lower: name.to_ascii_lowercase(),
+        pinyin_lower: crate::pinyin::initials_lower(&search),
+        search_lower: search,
+        name,
+        path: path.to_path_buf(),
+        launch,
+        keywords: String::new(),
+        icon_path: None,
+    })
+}
+
+#[cfg(windows)]
+fn derive_windows_entries(dir: &Path, depth: u8, out: &mut Vec<AppEntry>, budget: &mut usize) {
+    if depth == 0 || *budget == 0 {
         return;
     }
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
     for entry in read_dir.flatten() {
+        if *budget == 0 {
+            break;
+        }
         let path = entry.path();
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        if kind.is_symlink() {
+            continue;
+        }
         if kind.is_dir() {
-            derive_windows_entries(&path, depth - 1, out);
+            derive_windows_entries(&path, depth - 1, out, budget);
             continue;
         }
         let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
@@ -1323,54 +1674,10 @@ fn derive_windows_entries(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
         if !matches!(ext.as_str(), "lnk" | "url" | "exe") {
             continue;
         }
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let lower = stem.to_ascii_lowercase();
-        if lower.contains("uninstall") || lower.contains("readme") {
-            continue;
+        if let Some(entry) = windows_entry_for_path(&path, &ext) {
+            *budget = (*budget).saturating_sub(1);
+            out.push(entry);
         }
-        let name = stem.to_string();
-        let launch = Some(LaunchSpec {
-            program: path.to_string_lossy().into_owned(),
-            args: Vec::new(),
-            cwd: path.parent().map(Path::to_path_buf),
-        });
-        let mut search = format!("{name} {name}");
-        // Windows' shell search knows shortcuts by their target executable's
-        // name as well as the localized shortcut label (for example a Chinese
-        // `微信.lnk` pointing at `WeChat.exe` is found by typing `wechat`).
-        // Extract target executable hints from the shortcut payload so our
-        // index does the same.
-        if ext == "lnk" {
-            if let Ok(bytes) = fs::read(&path) {
-                for hint in extract_lnk_hints(&bytes) {
-                    search.push(' ');
-                    search.push_str(&hint);
-                }
-            }
-        } else if ext == "url" {
-            if let Ok(text) = fs::read_to_string(&path) {
-                for line in text.lines() {
-                    if let Some(url) = line.strip_prefix("URL=") {
-                        search.push(' ');
-                        search.push_str(url.trim());
-                    }
-                }
-            }
-        }
-        let search = search.to_lowercase();
-        out.push(AppEntry {
-            id: format!("app:{}", path.display()),
-            name_lower: name.to_ascii_lowercase(),
-            pinyin_lower: crate::pinyin::initials_lower(&search),
-            search_lower: search,
-            name,
-            path,
-            launch,
-            keywords: String::new(),
-            icon_path: None,
-        });
     }
 }
 
@@ -1819,5 +2126,46 @@ GenericName=Chat\nExec=/opt/wechat/bin/wechat %U\nComment=Instant messaging\n";
             hints.iter().any(|hint| hint.eq_ignore_ascii_case("WeChat")),
             "hints: {hints:?}"
         );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_portable_scan_finds_appimage_and_executables() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-portable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("Demo.AppImage"), b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("nested/tool"), b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("libdemo.so"), b"not an app").unwrap();
+        for path in [
+            dir.join("Demo.AppImage"),
+            dir.join("nested/tool"),
+            dir.join("libdemo.so"),
+        ] {
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+        let mut entries = Vec::new();
+        let mut budget = MAX_EXTRA_APP_ENTRIES;
+        collect_linux_portable(&dir, 3, &mut entries, &mut budget);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.name == "Demo" && entry.keywords == "appimage"));
+        assert!(entries.iter().any(|entry| entry.name == "tool"));
+        assert!(!entries.iter().any(|entry| entry.name == "libdemo"));
+        let demo = entries.iter().find(|entry| entry.name == "Demo").unwrap();
+        let spec = demo.launch.as_ref().unwrap();
+        assert_eq!(PathBuf::from(&spec.program), dir.join("Demo.AppImage"));
+        assert_eq!(spec.cwd.as_deref(), Some(dir.as_path()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

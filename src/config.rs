@@ -168,6 +168,12 @@ pub struct Config {
     pub file_index_max: usize,
     pub file_index_depth: usize,
     pub include_hidden_files: bool,
+    /// Extra folders scanned for portable apps, AppImages and executables.
+    pub app_dirs: Vec<String>,
+    /// External terminal program for `>` commands. Empty means auto-detect.
+    pub terminal: String,
+    /// Shell used for `>` commands and shell aliases. Empty uses $SHELL or the platform fallback.
+    pub shell: String,
     pub clipboard_enabled: bool,
     pub clipboard_limit: usize,
     pub clipboard_retention_days: u32,
@@ -208,6 +214,9 @@ impl Default for Config {
             file_index_max: 120_000,
             file_index_depth: 8,
             include_hidden_files: false,
+            app_dirs: Vec::new(),
+            terminal: String::new(),
+            shell: String::new(),
             clipboard_enabled: false,
             clipboard_limit: 200,
             clipboard_retention_days: 7,
@@ -239,6 +248,27 @@ impl Config {
         self.clipboard_retention_days = self.clipboard_retention_days.clamp(0, 3650);
         if self.clipboard_limit == 0 {
             self.clipboard_limit = 200;
+        }
+        let mut seen_app_dirs = std::collections::HashSet::new();
+        self.app_dirs.retain_mut(|dir| {
+            let trimmed = dir.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().any(char::is_control)
+                || !seen_app_dirs.insert(trimmed.to_string())
+            {
+                return false;
+            }
+            *dir = trimmed.to_string();
+            true
+        });
+        self.app_dirs.truncate(100);
+        self.terminal = self.terminal.trim().to_string();
+        if self.terminal.chars().any(char::is_control) || self.terminal.chars().count() > 1024 {
+            self.terminal.clear();
+        }
+        self.shell = self.shell.trim().to_string();
+        if self.shell.chars().any(char::is_control) || self.shell.chars().count() > 1024 {
+            self.shell.clear();
         }
         if self.hotkey.trim().is_empty() {
             self.hotkey = default_hotkey();
@@ -413,6 +443,34 @@ mod tests {
         assert_eq!(config.file_index_max, 1_000);
         assert_eq!(config.accent, "amber");
         assert!(!config.hotkey.is_empty());
+    }
+
+    #[test]
+    fn sanitize_cleans_app_dirs_and_terminal() {
+        let mut config = Config {
+            app_dirs: vec![
+                "  ~/Apps  ".into(),
+                "".into(),
+                "~/Apps".into(),
+                "bad\nline".into(),
+            ],
+            terminal: "  kitty\n".into(),
+            shell: "  /bin/zsh ".into(),
+            ..Default::default()
+        };
+        config.sanitize();
+        assert_eq!(config.app_dirs, vec!["~/Apps".to_string()]);
+        assert_eq!(config.terminal, "kitty");
+        assert_eq!(config.shell, "/bin/zsh");
+
+        let mut config = Config {
+            terminal: "kit\nty".into(),
+            shell: "zsh\n--login".into(),
+            ..Default::default()
+        };
+        config.sanitize();
+        assert!(config.terminal.is_empty());
+        assert!(config.shell.is_empty());
     }
 
     #[test]

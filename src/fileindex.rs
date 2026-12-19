@@ -15,7 +15,7 @@ use crate::fuzzy;
 use crate::platform::paths;
 use crate::util::{atomic_write, expand_tilde};
 
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -82,9 +82,12 @@ fn skipped_dir(name: &str) -> bool {
             | "appdata"
             | "$recycle.bin"
             | "system volume information"
-    ) || lower.ends_with(".app")
-        || lower.ends_with(".framework")
+    ) || lower.ends_with(".framework")
         || lower.ends_with(".bundle")
+}
+
+fn is_macos_app_bundle_name(name: &str) -> bool {
+    cfg!(target_os = "macos") && name.to_ascii_lowercase().ends_with(".app")
 }
 
 #[cfg(windows)]
@@ -139,6 +142,7 @@ pub fn build_index<F: FnMut(usize)>(config: &IndexConfig, mut progress: F) -> Fi
                 if is_dir && skipped_dir(&name) {
                     continue;
                 }
+                let is_app_bundle = is_dir && is_macos_app_bundle_name(&name);
                 // Windows shortcuts are application/URL launchers handled by
                 // the application index, not plain files.
                 #[cfg(windows)]
@@ -167,7 +171,7 @@ pub fn build_index<F: FnMut(usize)>(config: &IndexConfig, mut progress: F) -> Fi
                     size,
                     modified,
                 ));
-                if is_dir {
+                if is_dir && !is_app_bundle {
                     queue.push_back((path, depth + 1));
                 }
                 if index.entries.len() % 512 == 0 {
@@ -293,6 +297,9 @@ fn path_allowed(path: &Path, root: &Path, is_dir: bool, config: &IndexConfig) ->
         if (is_dir || !last) && skipped_dir(&name) {
             return false;
         }
+        if !last && is_macos_app_bundle_name(&name) {
+            return false;
+        }
     }
     #[cfg(windows)]
     if !is_dir
@@ -342,6 +349,7 @@ pub fn collect_updates(config: &IndexConfig, dirty: &[PathBuf]) -> IncrementalUp
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        let is_app_bundle = is_dir && is_macos_app_bundle_name(name);
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let size = meta.len();
         let modified = meta
@@ -360,7 +368,7 @@ pub fn collect_updates(config: &IndexConfig, dirty: &[PathBuf]) -> IncrementalUp
         );
         update.removals.retain(|removed| removed != &path);
         update.upserts.push(entry);
-        if is_dir {
+        if is_dir && !is_app_bundle {
             if let Ok(read_dir) = fs::read_dir(&path) {
                 for child in read_dir.flatten() {
                     let child_path = child.path();
@@ -701,6 +709,35 @@ mod tests {
         let index = build_index(&config, |_| {});
         assert_eq!(index.entries.len(), 1);
         assert!(index.entries[0].path.ends_with("notes.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_bundles_are_indexed_without_contents() {
+        let root = temp_dir("mac-app");
+        fs::create_dir_all(root.join("Demo.app/Contents")).unwrap();
+        fs::write(root.join("Demo.app/Contents/Info.plist"), "x").unwrap();
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        let config = IndexConfig {
+            roots: vec![root.clone()],
+            max_entries: 100,
+            max_depth: 4,
+            include_hidden: false,
+        };
+        let index = build_index(&config, |_| {});
+        assert!(index
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("Demo.app")));
+        assert!(!index
+            .entries
+            .iter()
+            .any(|entry| entry.path.to_string_lossy().contains("Contents")));
+        assert!(index
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("notes.txt")));
         let _ = fs::remove_dir_all(&root);
     }
 

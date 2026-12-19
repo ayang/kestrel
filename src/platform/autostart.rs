@@ -1,6 +1,7 @@
 //! Launch Kestrel automatically when the user signs in.
 
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 
 #[cfg(not(windows))]
@@ -8,7 +9,9 @@ use std::path::Path;
 #[cfg(not(windows))]
 use crate::platform::paths;
 
+#[cfg(windows)]
 const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const WINDOWS_VALUE: &str = "Kestrel";
 #[cfg(target_os = "macos")]
 const MACOS_LABEL: &str = "dev.kestrel.Kestrel";

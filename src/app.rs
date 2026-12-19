@@ -476,6 +476,7 @@ pub struct KestrelApp {
     settings_tab: SettingsTab,
     settings_hotkey: String,
     settings_roots: String,
+    settings_app_dirs: String,
     settings_message: Option<SettingsMessage>,
     extension_json_input: String,
     confirm_remove: Option<String>,
@@ -551,7 +552,7 @@ impl KestrelApp {
         let _ = paths::ensure_app_dirs();
         let mut config = Config::load();
         config.sanitize();
-        let apps = apps::scan_applications();
+        let apps = apps::scan_applications(&config.app_dirs);
         let mut usage = UsageStore::load();
         usage.prune(5_000);
         let mut clipboard = ClipboardHistory::load();
@@ -712,6 +713,7 @@ impl KestrelApp {
         let now = Instant::now();
         let settings_hotkey = config.hotkey.clone();
         let settings_roots = config.file_roots.join("\n");
+        let settings_app_dirs = config.app_dirs.join("\n");
         let launcher_center = config
             .launcher_center
             .map(|point| Pos2::new(point[0], point[1]));
@@ -743,6 +745,7 @@ impl KestrelApp {
             settings_tab: SettingsTab::General,
             settings_hotkey,
             settings_roots,
+            settings_app_dirs,
             settings_message: None,
             extension_json_input: String::new(),
             confirm_remove: None,
@@ -1440,9 +1443,15 @@ impl KestrelApp {
                 self.hide_window(ctx);
             }
             Action::RunShell(command) => {
-                let shell = open::default_shell();
-                let args = open::shell_args(&command);
-                if let Err(error) = open::launch(&shell, &args, None) {
+                let command = command.trim();
+                let request = if command.is_empty() {
+                    None
+                } else {
+                    Some(command)
+                };
+                if let Err(error) =
+                    open::launch_in_terminal(request, &self.config.terminal, &self.config.shell)
+                {
                     self.show_toast(ToastKind::Error, error);
                     return;
                 }
@@ -1897,6 +1906,7 @@ impl KestrelApp {
             .store(self.config.clipboard_enabled, Ordering::Relaxed);
         self.settings_hotkey = self.config.hotkey.clone();
         self.settings_roots = self.config.file_roots.join("\n");
+        self.settings_app_dirs = self.config.app_dirs.join("\n");
         self.autostart_enabled = autostart::enabled();
         if self.config.hotkey != old_hotkey {
             if let Err(error) = self.hotkey.register(&self.config.hotkey) {
@@ -1904,7 +1914,7 @@ impl KestrelApp {
                 self.show_toast(ToastKind::Warning, error);
             }
         }
-        self.apps = apps::scan_applications();
+        self.apps = apps::scan_applications(&self.config.app_dirs);
         self.extensions.reload();
         self.bump_file_search_generation();
         self.icon_cache.clear();
@@ -2393,6 +2403,7 @@ impl KestrelApp {
         self.autostart_enabled = autostart::enabled();
         self.settings_hotkey = self.config.hotkey.clone();
         self.settings_roots = self.config.file_roots.join("\n");
+        self.settings_app_dirs = self.config.app_dirs.join("\n");
         self.extension_json_input.clear();
         self.query.clear();
         self.input_focus_pending = false;
@@ -3898,6 +3909,56 @@ impl KestrelApp {
             }
         }
 
+        let mut terminal_changed = false;
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Command line");
+            settings_hint(
+                ui,
+                theme,
+                "Type `>` in the launcher to open a terminal, or `> command` to run a command there. Terminal and shell can be left empty to auto-detect.",
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Terminal")
+                    .font(theme::bold(11.0))
+                    .color(theme.muted),
+            );
+            let response = ui.add_sized(
+                [ui.available_width().min(440.0), CONTROL_HEIGHT],
+                TextEdit::singleline(&mut self.config.terminal)
+                    .id(Id::new("settings_terminal"))
+                    .font(egui::FontId::monospace(13.0))
+                    .margin(Margin::symmetric(10, 4))
+                    .vertical_align(Align::Center)
+                    .hint_text("Auto-detect ($TERMINAL, gnome-terminal…)"),
+            );
+            terminal_changed |= response.changed();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Shell")
+                    .font(theme::bold(11.0))
+                    .color(theme.muted),
+            );
+            let response = ui.add_sized(
+                [ui.available_width().min(440.0), CONTROL_HEIGHT],
+                TextEdit::singleline(&mut self.config.shell)
+                    .id(Id::new("settings_shell"))
+                    .font(egui::FontId::monospace(13.0))
+                    .margin(Margin::symmetric(10, 4))
+                    .vertical_align(Align::Center)
+                    .hint_text("Auto-detect ($SHELL, fallback sh)"),
+            );
+            terminal_changed |= response.changed();
+            settings_hint(
+                ui,
+                theme,
+                "Shell priority: this setting → $SHELL → /bin/sh (Unix); configured shell → COMSPEC/cmd.exe (Windows).",
+            );
+        });
+        if terminal_changed {
+            self.mark_config_dirty();
+        }
+
         let mut shortcuts_changed = false;
         let mut add_alias = false;
         let mut remove_alias: Option<usize> = None;
@@ -4152,7 +4213,9 @@ impl KestrelApp {
             });
         });
         if refresh_apps {
-            self.apps = apps::scan_applications();
+            self.apps = apps::scan_applications(&self.config.app_dirs);
+            self.icon_cache.clear();
+            self.icon_failed.clear();
             self.settings_message = Some(SettingsMessage {
                 text: format!("Refreshed applications · {} installed", self.apps.len()),
                 error: false,
@@ -4327,6 +4390,37 @@ impl KestrelApp {
             );
         });
 
+        let mut apply_apps = false;
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Portable apps & AppImage");
+            settings_hint(
+                ui,
+                theme,
+                "Extra folders scanned for `.AppImage` files, executable programs, `.desktop` entries (Linux), `.app` bundles (macOS) or `.exe`/`.lnk`/`.url` (Windows). Defaults such as ~/Applications and ~/Apps are also scanned. One folder per line; ~ is expanded automatically.",
+            );
+            ui.add_space(6.0);
+            ui.add(
+                TextEdit::multiline(&mut self.settings_app_dirs)
+                    .id(Id::new("settings_app_dirs"))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::FontId::monospace(12.0))
+                    .hint_text("~/Applications\n~/Apps\n/opt/portable"),
+            );
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    Button::new(RichText::new("Apply & refresh apps").color(theme.on_accent))
+                        .fill(theme.accent)
+                        .stroke(Stroke::new(1.0_f32, theme.accent_border))
+                        .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                )
+                .clicked()
+            {
+                apply_apps = true;
+            }
+        });
+
         let mut apply = false;
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Search roots");
@@ -4376,6 +4470,24 @@ impl KestrelApp {
             self.start_file_index(ctx, false);
             self.settings_message = Some(SettingsMessage {
                 text: "File index rebuild started in the background".into(),
+                error: false,
+            });
+        }
+        if apply_apps {
+            let dirs: Vec<String> = self
+                .settings_app_dirs
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            self.config.app_dirs = dirs;
+            self.save_config_now();
+            self.apps = apps::scan_applications(&self.config.app_dirs);
+            self.icon_cache.clear();
+            self.icon_failed.clear();
+            self.settings_message = Some(SettingsMessage {
+                text: format!("Scanned {} applications", self.apps.len()),
                 error: false,
             });
         }
@@ -5071,7 +5183,7 @@ impl KestrelApp {
             settings_hint(
                 ui,
                 theme,
-                "Type `>` for a shell command, `open`/`find` for files, `settings`, or any extension command keyword. Web prefixes such as `g`, `w`, `ddg` open a search.",
+                "Type `>` to open a terminal (or `> command` to run a command there), `open`/`find` for files, `settings`, or any extension command keyword. Web prefixes such as `g`, `w`, `ddg` open a search.",
             );
         });
         settings_card(ui, theme, |ui| {

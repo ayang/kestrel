@@ -20,7 +20,7 @@
   - `clipboard_enabled` 默认 `false`，关闭时不读取剪贴板；剪贴板历史只存本机并受条数/保留期/大小限制。
   - 扩展清单经 `Extension::validate()` 校验，脚本 `main` 路径必须校验并限制在扩展目录内（发现缺失要补齐并加测试），handler 合法；QuickJS 只暴露受限的 `kestrel.*` API，不提供文件系统/进程/环境/网络宿主模块。
   - 所有扩展 action 的权限由 **Rust 侧**最终检查（`clipboard.write`、`open_url`、`open_path`、`launch_app`、`notify`），脚本不能绕过；`readTextFile`（`filesystem.read`，≤1 MiB）、`fetch`（`network`，仅 http/https，超时与 1 MiB 上限）、`storage`（`storage`，独立目录、≤256 KiB、原子写）的限制不得放宽。
-  - `launch_app`/打开文件使用参数数组或平台 API，不经过 shell；`>` shell 仅来自用户明确输入；文件索引不跟随符号链接，预览读取有界。
+  - `launch_app`/打开文件使用参数数组或平台 API，不经过 shell；`>` 终端命令仅来自用户明确输入，外部终端由配置指定；文件索引不跟随符号链接，预览读取有界。
   - IPC 仅监听 `127.0.0.1`，只接受 `show`/`quit`/`reload` 固定消息，不能扩展为任意命令/文件传输。
   - 删除/写入/自启动/portal 文件只能操作 Kestrel 自己校验过的目录和条目；配置读取经过 `Config::sanitize()`，写入用 `atomic_write`。
 - 修改 `src/extensions/`、`src/platform/open.rs`、`system.rs`、`autostart.rs`、`portal_identity.rs`、`src/ipc.rs`、`config.rs`、`clipboard.rs`、`preview.rs`、`fileindex.rs`、`app.rs` 等安全敏感区域时，必须说明安全影响、保持现有安全不变量并添加拒绝/越权/超限的回归测试。

@@ -16,8 +16,8 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 
 | 能力 | Linux | macOS | Windows | 备注 |
 | --- | :---: | :---: | :---: | --- |
-| 应用扫描与启动 | ✅ | 🟡 | ✅ | Linux 解析 `.desktop` 与 PNG 图标；macOS 扫描 `.app`；Windows 扫描开始菜单、任务栏固定项、用户/公共/OneDrive 桌面以及 WindowsApps 里的 `.lnk/.url/.exe`，通过 `Action::Launch` 启动（`.lnk/.url` 走 ShellExecute，`.exe` 直接启动），不再按普通文件打开；已在 Windows 真机验证扫描与从搜索结果启动 Notepad。macOS 代码未在本机运行。 |
-| 文件索引/搜索 | ✅ | 🟡 | 🟡 | 同一套后台索引；跨平台路径处理。索引就绪后通过 `notify` 监听配置根目录，事件防抖后增量增删/更新条目并延迟写回缓存；中文文件名支持拼音首字母匹配。 |
+| 应用扫描与启动 | ✅ | 🟡 | ✅ | Linux 解析 `.desktop` 与 PNG 图标，并扫描 `~/Applications`、`~/AppImages`、`~/Apps` 及配置的 `app_dirs` 中的 `.AppImage`/可执行便携程序；macOS 扫描 `.app`；Windows 扫描开始菜单、任务栏固定项、用户/公共/OneDrive 桌面以及 WindowsApps 里的 `.lnk/.url/.exe`，也扫描默认/配置的便携应用目录，通过 `Action::Launch` 启动（`.lnk/.url` 走 ShellExecute，`.exe` 直接启动），不再按普通文件打开；已在 Windows 真机验证扫描与从搜索结果启动 Notepad。macOS 代码未在本机运行。 |
+| 文件索引/搜索 | ✅ | 🟡 | 🟡 | 同一套后台索引；跨平台路径处理。索引就绪后通过 `notify` 监听配置根目录，事件防抖后增量增删/更新条目并延迟写回缓存；中文文件名支持拼音首字母匹配。文件搜索范围内的 `.AppImage`（Linux）、`.exe`（Windows）与 `.app`（macOS）会转换为应用条目并使用 `Action::Launch`/应用打开动作；`find` 仍只定位文件。macOS `.app` 目录会作为条目索引但不深入其内部。 |
 | 计算器/单位换算 | ✅ | ✅ | ✅ | 纯 Rust；另含日期/Unix 时间戳、颜色 RGB/HSL/HEX、Base64、SHA-256 内联小工具。 |
 | 网页搜索关键字与回退 | ✅ | ✅ | ✅ | 使用系统默认浏览器。 |
 | 剪贴板历史（文本/图片/文件列表） | ✅ | 🟡 | 🟡 | 由 `arboard` 实现；Linux Wayland 需要支持 data-control 的合成器。文本、图片（PNG 缓存到 `clip-images/`）和可识别的文件列表都保存在本机历史中；默认关闭；默认关键字 `clip`（别名 `cb`、`clipboard`），启动器内 `Ctrl+Shift+V`（macOS `Cmd+Shift+V`）可直接打开。`Auto-paste after copy` 默认关闭：Windows 使用 `SendInput`，macOS 通过 AppleScript（可能需要辅助功能权限），Linux 需要 ydotool 或 xdotool。使用与限制说明见 [CLIPBOARD.md](CLIPBOARD.md)。 |
@@ -27,6 +27,7 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 快速预览 | ✅ | ✅ | ✅ | `Ctrl+P` 切换右侧 280px 预览面板：文本片段、图片缩略图/尺寸、文件夹前 40 项、文件大小与修改时间；读取上限 12 KB / 4000 字符。 |
 | 热键录制与随系统启动 | ✅ | 🟡 | ✅ | 设置 › General 提供 `Record shortcut`（录制按键组合并自动应用；Esc 取消）和 `Launch at login`：Linux 写 `~/.config/autostart/kestrel.desktop`，macOS 写 `~/Library/LaunchAgents/dev.kestrel.Kestrel.plist`，Windows 写 `HKCU\\...\\Run`。 |
 | 系统命令 | 🟡 | 🟡 | 🟡 | 锁屏/睡眠/清空回收站按平台调用外部工具，未在所有桌面环境验证。 |
+| 命令行与外部终端 | ✅ | 🟡 | 🟡 | 搜索框输入 `>` 打开终端，`> command` 在外部终端中运行并在结束后保留交互式 shell。终端默认自动检测（Linux `$TERMINAL`/常见模拟器，Windows Windows Terminal/`cmd`，macOS `Terminal`），可在设置 › General 或 `config.json` 的 `terminal` 指定。Shell 优先级：设置/`config.json` 的 `shell` → Unix `$SHELL`（如 zsh）/ Windows `%COMSPEC%` → `sh`/`cmd.exe`。不内置终端模拟器；Linux 参数构建与 shell 选择由单元测试覆盖，未在各桌面环境逐一交互验证。 |
 | 扩展（多命令/声明式动作/JavaScript） | ✅ | 🟡 | 🟡 | 内嵌 QuickJS 运行扩展脚本，不依赖系统 Node/Python；支持预设、搜索框内联 `completions` 参数建议（`Tab` 接受/循环，不占结果列表）、`launch_app` 启动本地 Agent、权限校验与 AI 生成 `extension.json` 桥接；脚本在声明权限后可使用受大小/超时上限约束的 `readTextFile`、`fetch` 与持久化 `storage`。 |
 | 全局唤起热键 | 🟡 | 🟡 | ✅ | 切换语义：未聚焦时显示并置前，再次按下（窗口已聚焦时）最小化隐藏。Linux X11 使用 `global-hotkey`；Linux Wayland 使用 XDG `GlobalShortcuts` portal（需要合成器/桌面支持、host app id/桌面条目，并可能要求用户确认；mock 流程已验证）；Windows 使用 `global-hotkey` 的 Win32 `RegisterHotKey` 并已在真实桌面验证 `Alt+Space`。X11/Windows/macOS 通过窗口层级请求置顶；原生 Wayland 只能请求激活/置前，不能强制持续置顶。没有 portal 时可绑定系统快捷键到 `kestrel --show`。 |
 | 单实例 IPC | ✅ | 🟡 | 🟡 | `127.0.0.1:47653`；端口被占用时功能退化但应用仍可使用。 |
@@ -104,10 +105,19 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 
 找不到对应工具时会显示错误 toast，不会崩溃。
 
+### 便携应用与外部终端
+
+- 应用扫描额外目录：默认扫描 `~/Applications`、`~/AppImages`、`~/Apps`；可在设置 › Files › `Portable apps & AppImage` 或 `config.json` 的 `app_dirs` 中添加更多目录（每行一个，支持 `~`）。`KESTREL_EXTRA_APP_DIRS` 环境变量也可追加目录（Linux/macOS 用 `:` 分隔，Windows 用 `;`）。
+- 文件搜索范围内的 `.AppImage` 也会被识别为应用（即使所在目录未加入 `app_dirs`）；不可执行或无执行权限的 AppImage 仍作为普通文件处理。
+- Linux 目录扫描识别 `.AppImage` 与带可执行权限的普通程序，跳过符号链接、隐藏项、动态库及无关文件；单次扫描最多 3 层、2000 个额外条目。支持相邻 `<name>.png/.svg` 图标。
+- `>` 命令使用外部终端：自动检测顺序为配置的 `terminal` → `$TERMINAL` → `x-terminal-emulator`/`gnome-terminal`/`konsole`/`kitty`/`alacritty`/`xfce4-terminal`/`mate-terminal`/`foot`/`wezterm`/`lxterminal`/`tilix`/`xterm`。可在 设置 › General › `Command line` 指定终端程序名或路径；找不到终端时会显示错误提示。
+- Shell 选择顺序：设置/`config.json` 的 `shell` → `$SHELL`（通常为用户默认登录 shell，例如 `/bin/zsh`）→ `/bin/sh`。配置了不存在/不可用的 shell 会显示错误提示；命令与命令结束后的交互 shell 都使用同一个选中的 shell。
+
 ## macOS 运行说明
 
-- 应用扫描根目录：`/Applications`、`/System/Applications`、`/System/Applications/Utilities`、`~/Applications`，以及环境变量 `KESTREL_EXTRA_APP_DIRS`（冒号分隔）。
+- 应用扫描根目录：`/Applications`、`/System/Applications`、`/System/Applications/Utilities`、`~/Applications`，以及配置的 `app_dirs`/环境变量 `KESTREL_EXTRA_APP_DIRS`（冒号分隔）。文件搜索范围内的 `.app` 包也会被索引为条目并显示为应用（不进入包内目录）。
 - 文件打开/定位使用 `open` / `open -R`；系统命令使用 `pmset`、`osascript` 与控制台辅助程序。
+- `>` 命令通过 `osascript` 让配置的终端 App（默认 `Terminal`，也可由 `terminal` 指定 App 名称）执行 shell 命令；shell 同样按 `shell` → `$SHELL` → `/bin/sh` 选择。该路径未在 macOS 真机实测。
 - 实时全局热键依赖辅助功能/输入监控权限（由 macOS 的 `global-hotkey` 后端要求决定）；未授权时请用系统快捷键调用 `kestrel --show`。
 - 扩展脚本由内嵌 QuickJS 运行；扩展通过 `launch_app` 的 `program` 字段调用外部可执行文件时，需要自行保证该程序存在且架构兼容。
 - 应用图标从 `Info.plist`/Resources 的 `.icns` 提取 PNG 并缓存到 `cache/app-icons/macos-*.png`；旧式非 PNG ICNS 回退到 `sips` 转换。该路径未在 macOS 主机实测。
@@ -115,6 +125,8 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 ## Windows 运行说明
 
 - 应用扫描来源：`%ProgramData%\Microsoft\Windows\Start Menu\Programs`、`%APPDATA%\Microsoft\Windows\Start Menu\Programs`、用户固定任务栏、`%LOCALAPPDATA%\Microsoft\WindowsApps`，以及用户/公共/OneDrive 桌面（深度 2）。每个 `.lnk`/`.url`/`.exe` 条目都识别为应用，失败或重复项按名称去重。
+- 便携/绿色软件：额外扫描 `~/Apps`、`~/Applications` 以及配置的 `app_dirs` / `KESTREL_EXTRA_APP_DIRS`（分号分隔）中的 `.exe`/`.lnk`/`.url`（深度 3，额外条目上限 2000，跳过符号链接）。文件搜索范围内的 `.exe` 也会按应用结果处理。
+- `>` 命令默认优先使用 Windows Terminal（`wt`），否则直接打开 shell 的新控制台；可在设置 › General 或 `config.json` 的 `terminal` 指定终端程序，`shell` 指定 shell（优先级：`shell` → `%COMSPEC%` → `cmd.exe`）。
 - 应用匹配会同时索引 `.lnk` 载荷中的目标可执行文件名（例如 `微信.lnk` → `WeChat.exe` 会加入 `wechat` 别名，类似 Windows 开始菜单按应用元数据而非仅显示名搜索的行为）、`.url` 的 URL、以及中文名称的拼音首字母，因此 `微信`、`wechat`、`wx` 都能命中同一个应用。
 - 应用通过 `Action::Launch` 启动：`.lnk`/`.url` 使用 ShellExecute（`open` crate），`.exe` 直接启动并以其所在目录为工作目录；不再走普通文件的 `OpenPath` 分支。
 - 应用图标通过 `SHGetFileInfoW` + `GetIconInfo` + `GetDIBits` 提取为 32×32 RGBA PNG，保存在 `cache/app-icons/<hash>.png`；首次扫描并行提取（COM 按调用线程初始化），之后启动直接复用缓存。没有可用图标的条目回退到统一的类型图标块。
