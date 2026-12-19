@@ -6,7 +6,7 @@
 //! background refresh runs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -15,7 +15,7 @@ use crate::fuzzy;
 use crate::platform::paths;
 use crate::util::{atomic_write, expand_tilde};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -24,6 +24,8 @@ pub struct FileEntry {
     /// Path relative to the search root, lowercase. This is what the matcher
     /// scores for path-like queries.
     pub rel_lower: String,
+    /// Lowercase pinyin initials of the file name (`微信.txt` → `wx.txt`).
+    pub pinyin_lower: String,
     pub is_dir: bool,
     pub size: u64,
     pub modified: u64,
@@ -156,14 +158,15 @@ pub fn build_index<F: FnMut(usize)>(config: &IndexConfig, mut progress: F) -> Fi
                     .unwrap_or(0);
                 let rel = path.strip_prefix(root).unwrap_or(&path);
                 let rel_lower = rel.to_string_lossy().to_lowercase();
-                index.entries.push(FileEntry {
-                    path: path.clone(),
-                    name_lower: name.to_lowercase(),
+                let name_lower = name.to_lowercase();
+                index.entries.push(make_entry(
+                    path.clone(),
+                    &name_lower,
                     rel_lower,
                     is_dir,
                     size,
                     modified,
-                });
+                ));
                 if is_dir {
                     queue.push_back((path, depth + 1));
                 }
@@ -175,6 +178,277 @@ pub fn build_index<F: FnMut(usize)>(config: &IndexConfig, mut progress: F) -> Fi
     }
     progress(index.entries.len());
     index
+}
+
+fn make_entry(
+    path: PathBuf,
+    name_lower: &str,
+    rel_lower: String,
+    is_dir: bool,
+    size: u64,
+    modified: u64,
+) -> FileEntry {
+    FileEntry {
+        pinyin_lower: crate::pinyin::initials_lower(name_lower),
+        path,
+        name_lower: name_lower.to_string(),
+        rel_lower,
+        is_dir,
+        size,
+        modified,
+    }
+}
+
+/// Patch emitted by the filesystem watcher after a debounced batch of changes.
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalUpdate {
+    pub upserts: Vec<FileEntry>,
+    pub removals: Vec<PathBuf>,
+}
+
+impl IncrementalUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.upserts.is_empty() && self.removals.is_empty()
+    }
+}
+
+impl FileIndex {
+    /// Apply an incremental patch from the watcher. Returns whether anything
+    /// changed in the index.
+    pub fn apply_update(&mut self, update: &IncrementalUpdate) -> bool {
+        let mut changed = false;
+        if !update.removals.is_empty() {
+            let before = self.entries.len();
+            self.entries.retain(|entry| {
+                !update
+                    .removals
+                    .iter()
+                    .any(|removed| entry.path == *removed || entry.path.starts_with(removed))
+            });
+            changed |= self.entries.len() != before;
+        }
+        if !update.upserts.is_empty() {
+            let positions: Option<HashMap<PathBuf, usize>> = if update.upserts.len() > 16 {
+                Some(
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| (entry.path.clone(), index))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            for entry in &update.upserts {
+                let existing = positions
+                    .as_ref()
+                    .and_then(|map| map.get(&entry.path).copied())
+                    .or_else(|| self.entries.iter().position(|item| item.path == entry.path));
+                match existing {
+                    Some(index) => {
+                        let current = &self.entries[index];
+                        if current.name_lower != entry.name_lower
+                            || current.rel_lower != entry.rel_lower
+                            || current.pinyin_lower != entry.pinyin_lower
+                            || current.is_dir != entry.is_dir
+                            || current.size != entry.size
+                            || current.modified != entry.modified
+                        {
+                            self.entries[index] = entry.clone();
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        self.entries.push(entry.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn root_for_path<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+}
+
+fn path_allowed(path: &Path, root: &Path, is_dir: bool, config: &IndexConfig) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() || components.len() > config.max_depth {
+        return false;
+    }
+    for (index, component) in components.iter().enumerate() {
+        let name = component.as_os_str().to_string_lossy();
+        if !config.include_hidden && name.starts_with('.') {
+            return false;
+        }
+        let last = index + 1 == components.len();
+        if (is_dir || !last) && skipped_dir(&name) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    if !is_dir
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_windows_shortcut)
+    {
+        return false;
+    }
+    true
+}
+
+/// Turn a debounced batch of changed paths into an incremental index patch.
+/// Paths that still exist become upserts (directories include their subtree);
+/// paths that disappeared become removals (directories remove their subtree).
+pub fn collect_updates(config: &IndexConfig, dirty: &[PathBuf]) -> IncrementalUpdate {
+    let mut update = IncrementalUpdate::default();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    for path in dirty {
+        if seen.insert(path.clone()) {
+            queue.push_back(path.clone());
+        }
+    }
+    while let Some(path) = queue.pop_front() {
+        let Some(root) = root_for_path(&config.roots, &path) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            if update.removals.iter().all(|removed| removed != &path) {
+                update.removals.push(path);
+            }
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if update.removals.iter().all(|removed| removed != &path) {
+                update.removals.push(path);
+            }
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if !path_allowed(&path, root, is_dir, config) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let size = meta.len();
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let entry = make_entry(
+            path.clone(),
+            &name.to_lowercase(),
+            rel.to_string_lossy().to_lowercase(),
+            is_dir,
+            size,
+            modified,
+        );
+        update.removals.retain(|removed| removed != &path);
+        update.upserts.push(entry);
+        if is_dir {
+            if let Ok(read_dir) = fs::read_dir(&path) {
+                for child in read_dir.flatten() {
+                    let child_path = child.path();
+                    if seen.insert(child_path.clone()) {
+                        queue.push_back(child_path);
+                    }
+                }
+            }
+        }
+    }
+    update
+}
+
+/// Watch the configured roots and invoke `on_update` with debounced patches.
+/// Blocks until `stop` disconnects or receives a message.
+pub fn run_watcher_blocking<F>(
+    config: IndexConfig,
+    stop: crossbeam_channel::Receiver<()>,
+    mut on_update: F,
+) -> Result<(), String>
+where
+    F: FnMut(IncrementalUpdate),
+{
+    use crossbeam_channel::{select, unbounded, RecvTimeoutError};
+    use notify::{RecursiveMode, Watcher};
+    use std::time::Duration;
+
+    let (event_tx, event_rx) = unbounded::<Result<notify::Event, notify::Error>>();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        let _ = event_tx.send(event);
+    })
+    .map_err(|error| format!("Could not create file watcher: {error}"))?;
+    let mut watched_any = false;
+    for root in &config.roots {
+        if !root.is_dir() {
+            continue;
+        }
+        match watcher.watch(root, RecursiveMode::Recursive) {
+            Ok(()) => watched_any = true,
+            Err(error) => eprintln!(
+                "kestrel: could not watch {} for changes: {error}",
+                root.display()
+            ),
+        }
+    }
+    if !watched_any {
+        return Ok(());
+    }
+    loop {
+        select! {
+            recv(stop) -> _message => {
+                break;
+            }
+            recv(event_rx) -> message => {
+                let Ok(Ok(event)) = message else {
+                    if message.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let mut dirty = event.paths;
+                // Coalesce bursts of events (editors often write several files
+                // for a single save) until the watcher stays quiet briefly.
+                loop {
+                    match event_rx.recv_timeout(Duration::from_millis(350)) {
+                        Ok(Ok(event)) => dirty.extend(event.paths),
+                        Ok(Err(_)) => continue,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    }
+                    if stop.try_recv().is_ok() {
+                        return Ok(());
+                    }
+                }
+                if stop.try_recv().is_ok() {
+                    return Ok(());
+                }
+                if dirty.is_empty() {
+                    continue;
+                }
+                let update = collect_updates(&config, &dirty);
+                if !update.is_empty() {
+                    on_update(update);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl FileIndex {
@@ -191,7 +465,10 @@ impl FileIndex {
             // the dynamic program; most indexed files fail here immediately.
             let name_candidate = fuzzy::could_match_terms(query, &entry.name_lower);
             let rel_candidate = fuzzy::could_match_terms(query, &entry.rel_lower);
-            if !name_candidate && !rel_candidate {
+            let pinyin_candidate = query.is_ascii()
+                && !entry.pinyin_lower.is_empty()
+                && fuzzy::could_match_terms(query, &entry.pinyin_lower);
+            if !name_candidate && !rel_candidate && !pinyin_candidate {
                 continue;
             }
             let name_score = if name_candidate {
@@ -204,11 +481,20 @@ impl FileIndex {
             } else {
                 None
             };
-            let score = match (name_score, rel_score) {
-                (Some(name), Some(rel)) => (name + 1.5).max(rel * 0.75),
-                (Some(name), None) => name + 1.5,
-                (None, Some(rel)) => rel * 0.75,
-                (None, None) => continue,
+            let pinyin_score = if pinyin_candidate {
+                scratch
+                    .score_terms(query, &entry.pinyin_lower)
+                    .map(|score| score * 0.92)
+            } else {
+                None
+            };
+            let score = match (name_score, rel_score, pinyin_score) {
+                (Some(name), Some(rel), _) => (name + 1.5).max(rel * 0.75),
+                (Some(name), None, _) => name + 1.5,
+                (None, Some(rel), Some(pinyin)) => (rel * 0.75).max(pinyin + 1.35),
+                (None, Some(rel), None) => rel * 0.75,
+                (None, None, Some(pinyin)) => pinyin + 1.35,
+                (None, None, None) => continue,
             };
             matches.push((score + if entry.is_dir { 0.1 } else { 0.0 }, entry));
         }
@@ -237,6 +523,8 @@ struct CacheEntry {
     p: String,
     #[serde(default)]
     r: String,
+    #[serde(default)]
+    y: String,
     d: bool,
     s: u64,
     m: u64,
@@ -271,10 +559,16 @@ impl FileIndex {
                 } else {
                     entry.r
                 };
+                let pinyin_lower = if entry.y.is_empty() {
+                    crate::pinyin::initials_lower(&name_lower)
+                } else {
+                    entry.y
+                };
                 FileEntry {
                     path,
                     name_lower,
                     rel_lower,
+                    pinyin_lower,
                     is_dir: entry.d,
                     size: entry.s,
                     modified: entry.m,
@@ -298,6 +592,7 @@ impl FileIndex {
                 .map(|entry| CacheEntry {
                     p: entry.path.to_string_lossy().into_owned(),
                     r: entry.rel_lower.clone(),
+                    y: entry.pinyin_lower.clone(),
                     d: entry.is_dir,
                     s: entry.size,
                     m: entry.modified,
@@ -406,6 +701,45 @@ mod tests {
         let index = build_index(&config, |_| {});
         assert_eq!(index.entries.len(), 1);
         assert!(index.entries[0].path.ends_with("notes.txt"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_updates_add_remove_and_follow_directories() {
+        let root = temp_dir("incremental");
+        fs::write(root.join("first.txt"), "x").unwrap();
+        fs::write(root.join("微信.txt"), "x").unwrap();
+        let config = IndexConfig {
+            roots: vec![root.clone()],
+            max_entries: 100,
+            max_depth: 4,
+            include_hidden: false,
+        };
+        let mut index = build_index(&config, |_| {});
+        assert!(index.search("wx", 10).iter().any(|(_, entry)| entry
+            .path
+            .ends_with("微信.txt")));
+
+        fs::write(root.join("second.txt"), "y").unwrap();
+        let update = collect_updates(&config, &[root.join("second.txt")]);
+        assert!(index.apply_update(&update));
+        assert!(index.search("second", 10).len() == 1);
+
+        fs::remove_file(root.join("first.txt")).unwrap();
+        let update = collect_updates(&config, &[root.join("first.txt")]);
+        assert!(index.apply_update(&update));
+        assert!(index.search("first", 10).is_empty());
+
+        fs::create_dir_all(root.join("folder/sub")).unwrap();
+        fs::write(root.join("folder/sub/deep.txt"), "z").unwrap();
+        let update = collect_updates(&config, &[root.join("folder")]);
+        assert!(index.apply_update(&update));
+        assert!(index.search("deep", 10).len() == 1);
+
+        fs::remove_dir_all(root.join("folder")).unwrap();
+        let update = collect_updates(&config, &[root.join("folder")]);
+        assert!(index.apply_update(&update));
+        assert!(index.search("deep", 10).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

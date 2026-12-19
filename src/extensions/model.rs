@@ -99,6 +99,10 @@ pub struct Command {
     pub actions: Vec<ActionSpec>,
     #[serde(default)]
     pub handler: Option<String>,
+    /// Optional suggested arguments surfaced after the keyword and completed
+    /// with Tab.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completions: Vec<String>,
 }
 
 impl Default for Command {
@@ -111,6 +115,7 @@ impl Default for Command {
             input: default_input(),
             actions: Vec::new(),
             handler: None,
+            completions: Vec::new(),
         }
     }
 }
@@ -178,6 +183,14 @@ impl Extension {
         if self.id.is_empty() {
             self.id = crate::util::slugify(&self.name);
             messages.push(format!("Missing extension id; using `{}`", self.id));
+        } else if !self.id.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
+        }) || self.id.starts_with('.')
+            || self.id.contains("..")
+        {
+            let safe = crate::util::slugify(&self.id);
+            messages.push(format!("Invalid extension id `{}`; using `{safe}`", self.id));
+            self.id = safe;
         }
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
@@ -215,6 +228,8 @@ impl Extension {
                 command.name = command.id.clone();
             }
             command.keywords = clean_keywords(&command.keywords);
+            command.completions = clean_keywords(&command.completions);
+            command.completions.truncate(100);
             command.handler = command
                 .handler
                 .as_deref()
@@ -288,6 +303,34 @@ impl Extension {
 
     pub fn command_primary_keyword(&self, command: &Command) -> Option<String> {
         self.command_keywords(command).into_iter().next()
+    }
+
+    /// Completions for the current argument prefix, preferring prefix matches
+    /// and then fuzzy matches, up to `limit`.
+    pub fn completions_for(&self, command: &Command, args: &str, limit: usize) -> Vec<String> {
+        let prefix = args.trim().to_lowercase();
+        let mut prefix_hits = Vec::new();
+        let mut fuzzy_hits = Vec::new();
+        for completion in &command.completions {
+            let lower = completion.to_lowercase();
+            if prefix.is_empty() || lower.starts_with(&prefix) {
+                prefix_hits.push(completion.clone());
+            } else if crate::fuzzy::score_terms(&prefix, &lower).is_some() {
+                fuzzy_hits.push(completion.clone());
+            }
+        }
+        prefix_hits.extend(fuzzy_hits);
+        prefix_hits.truncate(limit);
+        prefix_hits
+    }
+
+    pub fn first_completion(&self, command: &Command, args: &str) -> Option<String> {
+        let prefix = args.trim().to_lowercase();
+        command
+            .completions
+            .iter()
+            .find(|completion| completion.to_lowercase().starts_with(&prefix))
+            .cloned()
     }
 
     pub fn substitute(&self, template: &str, query: &str, keyword: &str, encode: bool) -> String {
@@ -389,6 +432,7 @@ mod tests {
                     input: InputMode::Required,
                     actions: vec![],
                     handler: Some("read".into()),
+                    ..Default::default()
                 },
                 Command {
                     id: "write".into(),
@@ -398,6 +442,7 @@ mod tests {
                     input: InputMode::Required,
                     actions: vec![],
                     handler: Some("write".into()),
+                    ..Default::default()
                 },
             ],
             ..Default::default()

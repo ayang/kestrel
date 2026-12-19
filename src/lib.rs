@@ -3,6 +3,7 @@
 pub mod app;
 pub mod calculator;
 pub mod cli;
+pub mod complete;
 pub mod config;
 pub mod extensions;
 pub mod fileindex;
@@ -12,9 +13,11 @@ pub mod icons;
 pub mod ipc;
 pub mod model;
 pub mod platform;
+pub mod pinyin;
 pub mod preview;
 pub mod search;
 pub mod theme;
+pub mod tools;
 pub mod usage;
 pub mod util;
 

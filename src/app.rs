@@ -15,6 +15,7 @@ use eframe::egui::{
 };
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
+use crate::complete;
 use crate::config::{Alias, Config, Favorite, ShortcutAction};
 use crate::extensions::engine::{self, Effect, RunOutcome};
 use crate::extensions::presets;
@@ -234,6 +235,10 @@ enum FileEvent {
         index: FileIndex,
         error: Option<String>,
     },
+    Incremental {
+        job: u64,
+        update: fileindex::IncrementalUpdate,
+    },
 }
 
 struct FileSearchJob {
@@ -264,8 +269,11 @@ enum ExtEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteCommand {
     Open,
+    OpenWith,
     Reveal,
     Copy,
+    CopyFileName,
+    CopyParentDir,
     ToggleFavorite,
     TogglePreview,
 }
@@ -274,8 +282,11 @@ impl PaletteCommand {
     fn label(self, pinned: bool) -> &'static str {
         match self {
             PaletteCommand::Open => "Open",
+            PaletteCommand::OpenWith => "Open with…",
             PaletteCommand::Reveal => "Reveal in file manager",
             PaletteCommand::Copy => "Copy",
+            PaletteCommand::CopyFileName => "Copy file name",
+            PaletteCommand::CopyParentDir => "Copy parent folder path",
             PaletteCommand::ToggleFavorite => {
                 if pinned {
                     "Remove from favorites"
@@ -294,6 +305,18 @@ struct PaletteState {
     commands: Vec<PaletteCommand>,
     selected: usize,
     pinned: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CompletionCycle {
+    candidates: Vec<String>,
+    index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CompletionHint {
+    suffix: String,
+    label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,6 +470,7 @@ pub struct KestrelApp {
     preview_cache: Option<PreviewData>,
     preview_texture: Option<(PathBuf, egui::TextureHandle)>,
     action_palette: Option<PaletteState>,
+    completion_cycle: Option<CompletionCycle>,
 
     in_settings: bool,
     settings_tab: SettingsTab,
@@ -471,6 +495,9 @@ pub struct KestrelApp {
     file_indexing: bool,
     file_progress: usize,
     file_error: Option<String>,
+    file_watch_stop: Option<Sender<()>>,
+    file_cache_dirty: bool,
+    file_cache_save_at: Option<Instant>,
 
     file_search_tx: Sender<FileSearchJob>,
     file_search_rx: Receiver<FileSearchResultMsg>,
@@ -711,6 +738,7 @@ impl KestrelApp {
             preview_cache: None,
             preview_texture: None,
             action_palette: None,
+            completion_cycle: None,
             in_settings: false,
             settings_tab: SettingsTab::General,
             settings_hotkey,
@@ -732,6 +760,9 @@ impl KestrelApp {
             file_indexing: false,
             file_progress: 0,
             file_error: None,
+            file_watch_stop: None,
+            file_cache_dirty: false,
+            file_cache_save_at: None,
             file_search_tx,
             file_search_rx,
             _file_search_thread: file_search_thread,
@@ -783,6 +814,11 @@ impl KestrelApp {
     // -----------------------------------------------------------------------
 
     fn start_file_index(&mut self, ctx: &Context, use_cache: bool) {
+        if let Some(stop) = self.file_watch_stop.take() {
+            let _ = stop.send(());
+        }
+        self.file_cache_dirty = false;
+        self.file_cache_save_at = None;
         self.file_job_id = self.file_job_id.wrapping_add(1);
         let job = self.file_job_id;
         self.file_indexing = true;
@@ -791,6 +827,7 @@ impl KestrelApp {
         let config = self.config.clone();
         let tx = self.file_tx.clone();
         let ctx = ctx.clone();
+        let (watch_stop_tx, watch_stop_rx) = unbounded::<()>();
         let spawned = std::thread::Builder::new()
             .name("kestrel-file-index".into())
             .spawn(move || {
@@ -828,10 +865,24 @@ impl KestrelApp {
                     error: None,
                 });
                 ctx.request_repaint();
+                let watch_tx = tx.clone();
+                let watch_ctx = ctx.clone();
+                if let Err(error) = fileindex::run_watcher_blocking(
+                    index_config,
+                    watch_stop_rx,
+                    move |update| {
+                        let _ = watch_tx.send(FileEvent::Incremental { job, update });
+                        watch_ctx.request_repaint();
+                    },
+                ) {
+                    eprintln!("kestrel: {error}");
+                }
             });
         if let Err(error) = spawned {
             self.file_indexing = false;
             self.file_error = Some(format!("Could not start the file indexer: {error}"));
+        } else {
+            self.file_watch_stop = Some(watch_stop_tx);
         }
     }
 
@@ -860,6 +911,23 @@ impl KestrelApp {
                         self.files = Arc::new(index);
                         self.bump_file_search_generation();
                         refresh = true;
+                    }
+                }
+                FileEvent::Incremental { job, update } => {
+                    if job == self.file_job_id {
+                        let (changed, count) = {
+                            let index = Arc::make_mut(&mut self.files);
+                            let changed = index.apply_update(&update);
+                            (changed, index.entries.len())
+                        };
+                        if changed {
+                            self.bump_file_search_generation();
+                            self.file_progress = count;
+                            self.file_cache_dirty = true;
+                            self.file_cache_save_at =
+                                Some(Instant::now() + Duration::from_millis(1500));
+                            refresh = true;
+                        }
                     }
                 }
             }
@@ -1461,8 +1529,93 @@ impl KestrelApp {
         };
         match item.action {
             Action::Autocomplete(text) => self.set_query(ctx, &text),
+            Action::ExtensionCommand {
+                extension_id,
+                command_id,
+                args,
+                keyword,
+            } => {
+                let completion = self.extensions.by_id(&extension_id).and_then(|extension| {
+                    let command = extension.command(&command_id)?;
+                    extension.first_completion(command, &args)
+                });
+                if let Some(completion) = completion {
+                    if !completion.eq_ignore_ascii_case(args.trim()) {
+                        let query = if keyword.trim().is_empty() {
+                            completion
+                        } else {
+                            format!("{} {}", keyword.trim(), completion)
+                        };
+                        self.set_query(ctx, &query);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    fn complete_inline(&mut self, ctx: &Context) {
+        if let Some(cycle) = self.completion_cycle.clone() {
+            if cycle.candidates.len() > 1
+                && cycle
+                    .candidates
+                    .get(cycle.index)
+                    .is_some_and(|candidate| candidate == &self.query)
+            {
+                let next = (cycle.index + 1) % cycle.candidates.len();
+                let text = cycle.candidates[next].clone();
+                if let Some(state) = self.completion_cycle.as_mut() {
+                    state.index = next;
+                }
+                self.apply_query_text(ctx, &text);
+                return;
+            }
+            self.completion_cycle = None;
+        }
+        let matches = complete::matches(&self.query, &self.config, &self.extensions);
+        let Some(first) = matches.first() else {
+            self.tab_complete(ctx);
+            return;
+        };
+        if matches.len() > 1 {
+            self.completion_cycle = Some(CompletionCycle {
+                candidates: matches.iter().map(|item| item.full.clone()).collect(),
+                index: 0,
+            });
+        } else {
+            self.completion_cycle = None;
+        }
+        let text = first.full.clone();
+        if text != self.query {
+            self.apply_query_text(ctx, &text);
+        }
+    }
+
+    fn completion_hint(&self) -> Option<CompletionHint> {
+        if let Some(cycle) = &self.completion_cycle {
+            if cycle.candidates.len() > 1
+                && cycle
+                    .candidates
+                    .get(cycle.index)
+                    .is_some_and(|candidate| candidate == &self.query)
+            {
+                return Some(CompletionHint {
+                    suffix: String::new(),
+                    label: format!("Tab {}/{}", cycle.index + 1, cycle.candidates.len()),
+                });
+            }
+        }
+        let matches = complete::matches(&self.query, &self.config, &self.extensions);
+        let first = matches.first()?;
+        let label = if matches.len() > 1 {
+            format!("Tab 1/{}", matches.len())
+        } else {
+            "Tab".to_string()
+        };
+        Some(CompletionHint {
+            suffix: first.suffix.clone(),
+            label,
+        })
     }
 
     fn open_action_palette(&mut self) {
@@ -1478,11 +1631,23 @@ impl KestrelApp {
             .iter()
             .any(|favorite| favorite.id == item.id);
         let mut commands = vec![PaletteCommand::Open];
-        if item.reveal_target().is_some() {
+        let reveal_target = item.reveal_target();
+        if let Some(path) = &reveal_target {
+            if path.exists() {
+                commands.push(PaletteCommand::OpenWith);
+            }
             commands.push(PaletteCommand::Reveal);
         }
         if item.copy_payload().is_some() {
             commands.push(PaletteCommand::Copy);
+        }
+        if let Some(path) = &reveal_target {
+            if path.file_name().is_some() {
+                commands.push(PaletteCommand::CopyFileName);
+            }
+            if path.parent().is_some() {
+                commands.push(PaletteCommand::CopyParentDir);
+            }
         }
         if shortcut_from_item(&item).is_some() {
             commands.push(PaletteCommand::ToggleFavorite);
@@ -1505,6 +1670,18 @@ impl KestrelApp {
         let item = state.item;
         match command {
             PaletteCommand::Open => self.activate(ctx, item),
+            PaletteCommand::OpenWith => {
+                let Some(path) = item.reveal_target() else {
+                    return;
+                };
+                match open::open_with(&path) {
+                    Ok(()) => {
+                        self.record_usage(&item.id);
+                        self.hide_window(ctx);
+                    }
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
             PaletteCommand::Reveal => {
                 let Some(path) = item.reveal_target() else {
                     return;
@@ -1523,6 +1700,31 @@ impl KestrelApp {
                 };
                 match self.copy_to_clipboard(&text) {
                     Ok(()) => self.show_toast(ToastKind::Success, "Copied to clipboard"),
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
+            PaletteCommand::CopyFileName => {
+                let Some(path) = item.reveal_target() else {
+                    return;
+                };
+                let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned())
+                else {
+                    return;
+                };
+                match self.copy_to_clipboard(&name) {
+                    Ok(()) => self.show_toast(ToastKind::Success, "Copied file name"),
+                    Err(error) => self.show_toast(ToastKind::Error, error),
+                }
+            }
+            PaletteCommand::CopyParentDir => {
+                let Some(path) = item.reveal_target() else {
+                    return;
+                };
+                let Some(parent) = path.parent().map(|parent| parent.display().to_string()) else {
+                    return;
+                };
+                match self.copy_to_clipboard(&parent) {
+                    Ok(()) => self.show_toast(ToastKind::Success, "Copied folder path"),
                     Err(error) => self.show_toast(ToastKind::Error, error),
                 }
             }
@@ -1661,6 +1863,11 @@ impl KestrelApp {
     }
 
     fn set_query(&mut self, ctx: &Context, query: &str) {
+        self.completion_cycle = None;
+        self.apply_query_text(ctx, query);
+    }
+
+    fn apply_query_text(&mut self, ctx: &Context, query: &str) {
         self.query = query.to_string();
         self.selected = 0;
         self.scroll_to_selected = false;
@@ -1839,6 +2046,10 @@ impl KestrelApp {
         }
         let _ = self.usage.save();
         let _ = self.clipboard.save();
+        if self.file_cache_dirty {
+            self.file_cache_dirty = false;
+            let _ = self.files.save_cache();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2483,7 +2694,7 @@ impl KestrelApp {
             return;
         }
         if actions.tab {
-            self.tab_complete(ctx);
+            self.complete_inline(ctx);
             return;
         }
         let count = self.results.len();
@@ -2634,6 +2845,7 @@ impl KestrelApp {
                         self.scroll_to_selected = false;
                         self.auto_hide_at = None;
                         self.action_palette = None;
+                        self.completion_cycle = None;
                         if self.query.trim().is_empty() {
                             self.preview_open = false;
                             self.preview_cache = None;
@@ -2641,6 +2853,64 @@ impl KestrelApp {
                         }
                         self.update_results(ctx);
                         self.sync_launcher_size(ctx);
+                    }
+                    if let Some(hint) = self.completion_hint() {
+                        let painter = ui.painter().clone();
+                        let query_font = egui::FontId::proportional(25.0);
+                        let query_galley = painter.layout_no_wrap(
+                            self.query.clone(),
+                            query_font.clone(),
+                            theme.text,
+                        );
+                        let text_right = text_rect.right() - 6.0;
+                        let mut x = text_rect.left() + query_galley.size().x + 3.0;
+                        if x < text_right {
+                            let clip = Rect::from_min_max(
+                                text_rect.min,
+                                Pos2::new(text_rect.right(), text_rect.bottom()),
+                            );
+                            let ghost_color = theme::mix(theme.faint, theme.accent_bright, 0.16);
+                            let painter = painter.with_clip_rect(clip);
+                            let y = text_rect.center().y - query_galley.size().y * 0.5;
+                            if !hint.suffix.is_empty() {
+                                let suffix_galley = painter.layout_no_wrap(
+                                    hint.suffix.clone(),
+                                    query_font,
+                                    ghost_color,
+                                );
+                                painter.galley(
+                                    Pos2::new(x, y),
+                                    suffix_galley.clone(),
+                                    ghost_color,
+                                );
+                                x += suffix_galley.size().x + 10.0;
+                            }
+                            let label_font = egui::FontId::proportional(9.5);
+                            let label_galley =
+                                painter.layout_no_wrap(hint.label.clone(), label_font, theme.muted);
+                            let chip_width = label_galley.size().x + 12.0;
+                            if x + chip_width <= text_right {
+                                let chip = Rect::from_min_size(
+                                    Pos2::new(x, text_rect.center().y - 8.5),
+                                    Vec2::new(chip_width, 17.0),
+                                );
+                                painter.rect_filled(chip, CornerRadius::same(5), theme.surface_alt);
+                                painter.rect_stroke(
+                                    chip,
+                                    CornerRadius::same(5),
+                                    Stroke::new(1.0_f32, theme.border),
+                                    StrokeKind::Inside,
+                                );
+                                painter.galley(
+                                    Pos2::new(
+                                        chip.left() + 6.0,
+                                        chip.center().y - label_galley.size().y * 0.5,
+                                    ),
+                                    label_galley,
+                                    theme.muted,
+                                );
+                            }
+                        }
                     }
                     let settings_clicked = {
                         let painter = ui.painter().clone();
@@ -4763,7 +5033,7 @@ impl KestrelApp {
                     ("⌥↵", "Reveal the selected file"),
                     ("⌘↵ / ⌘C", "Copy the selected result"),
                     ("⌘⇧V", "Open clipboard history"),
-                    ("Tab", "Complete an autocomplete suggestion"),
+                    ("Tab", "Accept inline completion (press again to cycle)"),
                     ("⌘,", "Open settings"),
                     ("Esc", "Minimize the launcher and keep its Dock icon"),
                 ]
@@ -4777,7 +5047,7 @@ impl KestrelApp {
                     ("Alt+Enter", "Reveal the selected file"),
                     ("Ctrl+Enter / Ctrl+C", "Copy the selected result"),
                     ("Ctrl+Shift+V", "Open clipboard history"),
-                    ("Tab", "Complete an autocomplete suggestion"),
+                    ("Tab", "Accept inline completion (press again to cycle)"),
                     ("Ctrl+,", "Open settings"),
                     ("Esc", "Minimize the launcher and keep its taskbar icon"),
                 ]
@@ -5035,6 +5305,21 @@ impl eframe::App for KestrelApp {
         }
         self.sync_launcher_size(ctx);
         self.poll_file_events(ctx);
+        if let Some(due) = self.file_cache_save_at {
+            let now = Instant::now();
+            if now >= due {
+                self.file_cache_save_at = None;
+                if self.file_cache_dirty {
+                    self.file_cache_dirty = false;
+                    let index = self.files.clone();
+                    std::thread::spawn(move || {
+                        let _ = index.save_cache();
+                    });
+                }
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
         self.poll_file_search_results(ctx);
         self.poll_clipboard_events(ctx);
         self.poll_extension_events(ctx);
@@ -6000,6 +6285,7 @@ Command fields:
 - description: short description
 - keywords: array of trigger keywords; can contain spaces (e.g. "pdf read")
 - input: "required" | "optional" | "none"
+- completions: optional array of suggested arguments (e.g. ["hello","world"]) shown as inline ghost text in the search field and completed/cycled with Tab
 - actions: array of declarative actions (preferred)
 
 Allowed actions and required permissions:

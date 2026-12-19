@@ -59,6 +59,7 @@ data/extensions/<slug>/
 | `input` | `required`、`optional` 或 `none`。 |
 | `actions` | 声明式动作列表；与 `handler` 二选一。 |
 | `handler` | `main.js` 中要调用的函数名。 |
+| `completions` | 可选的参数建议列表（如 `["hello","world"]`）；输入命令关键字或参数前缀时，以搜索框内联淡色虚影显示补全（`Tab` 接受、连续 `Tab` 循环候选），不占用结果列表。 |
 
 关键字匹配不区分大小写；关键字必须是完整输入，或后面跟空白再加参数。多个关键字匹配时优先最长关键字。
 
@@ -100,14 +101,19 @@ function upper(ctx) {
 
 宿主 API：
 
-- `kestrel.copy(text)`
-- `kestrel.notify(title, text)`
-- `kestrel.openUrl(url, encode?)`
-- `kestrel.openPath(path)`
-- `kestrel.launchApp(app, args?)`
-- `kestrel.log(message)`
+| API | 权限 | 说明 |
+| --- | --- | --- |
+| `kestrel.copy(text)` | `clipboard.write` | 复制文本。 |
+| `kestrel.notify(title, text)` | `notify` | 显示提示。 |
+| `kestrel.openUrl(url, encode?)` | `open_url` | 打开 URL。 |
+| `kestrel.openPath(path)` | `open_path` | 打开路径。 |
+| `kestrel.launchApp(app, args?)` | `launch_app` | 启动已扫描应用。 |
+| `kestrel.log(message)` | — | 写入活动日志。 |
+| `kestrel.readTextFile(path, maxBytes?)` | `filesystem.read` | 同步读取文本文件；相对路径基于扩展目录，支持 `~/`；默认 64 KiB，上限 1 MiB，超出时截断（UTF-8 无效字节会被替换）。 |
+| `kestrel.fetch(url, options?)` | `network` | 同步 HTTP(S) 请求；`options` 支持 `method`（GET/POST/PUT/PATCH/DELETE/HEAD）、`headers`、`body`、`timeoutMs`（默认 10000，范围 500–30000）、`maxBytes`（默认 65536，上限 1 MiB）；返回 `{ ok, status, body, contentType, truncated }`，传输失败会抛出错误。 |
+| `kestrel.storage.get/set/remove/keys` | `storage` | 扩展持久化 JSON 存储；保存在 `data/extension-data/<id>/storage.json`，整体上限 256 KiB，跨调用保留。 |
 
-处理器也可以返回 `{ "actions": [ActionSpec...], "message": "..." }`；直接调用 `kestrel.*` 产生的动作与返回的动作都会经过权限检查。脚本是同步执行的，不支持 `async`/Promise、文件或网络访问。
+处理器也可以返回 `{ "actions": [ActionSpec...], "message": "..." }`；直接调用 `kestrel.*` 产生的动作与返回的动作都会经过权限检查。脚本在独立工作线程中同步执行，不支持 `async`/Promise；文件与网络访问需要声明对应权限并受上面的超时与大小上限约束。
 
 ## 4. 预设与 AI 创建
 

@@ -17,17 +17,17 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 能力 | Linux | macOS | Windows | 备注 |
 | --- | :---: | :---: | :---: | --- |
 | 应用扫描与启动 | ✅ | 🟡 | ✅ | Linux 解析 `.desktop` 与 PNG 图标；macOS 扫描 `.app`；Windows 扫描开始菜单、任务栏固定项、用户/公共/OneDrive 桌面以及 WindowsApps 里的 `.lnk/.url/.exe`，通过 `Action::Launch` 启动（`.lnk/.url` 走 ShellExecute，`.exe` 直接启动），不再按普通文件打开；已在 Windows 真机验证扫描与从搜索结果启动 Notepad。macOS 代码未在本机运行。 |
-| 文件索引/搜索 | ✅ | 🟡 | 🟡 | 同一套后台索引；跨平台路径处理。 |
-| 计算器/单位换算 | ✅ | ✅ | ✅ | 纯 Rust。 |
+| 文件索引/搜索 | ✅ | 🟡 | 🟡 | 同一套后台索引；跨平台路径处理。索引就绪后通过 `notify` 监听配置根目录，事件防抖后增量增删/更新条目并延迟写回缓存；中文文件名支持拼音首字母匹配。 |
+| 计算器/单位换算 | ✅ | ✅ | ✅ | 纯 Rust；另含日期/Unix 时间戳、颜色 RGB/HSL/HEX、Base64、SHA-256 内联小工具。 |
 | 网页搜索关键字与回退 | ✅ | ✅ | ✅ | 使用系统默认浏览器。 |
 | 剪贴板历史（文本/图片/文件列表） | ✅ | 🟡 | 🟡 | 由 `arboard` 实现；Linux Wayland 需要支持 data-control 的合成器。文本、图片（PNG 缓存到 `clip-images/`）和可识别的文件列表都保存在本机历史中；默认关闭；默认关键字 `clip`（别名 `cb`、`clipboard`），启动器内 `Ctrl+Shift+V`（macOS `Cmd+Shift+V`）可直接打开。`Auto-paste after copy` 默认关闭：Windows 使用 `SendInput`，macOS 通过 AppleScript（可能需要辅助功能权限），Linux 需要 ydotool 或 xdotool。使用与限制说明见 [CLIPBOARD.md](CLIPBOARD.md)。 |
 | 复制结果到剪贴板 | ✅ | ✅ | ✅ | 图片和文件列表可写回剪贴板（Windows 文件列表经 PowerShell `Set-Clipboard`，macOS 经 AppleScript，Linux 回退为多行路径文本）；可选自动粘贴。 |
 | 文本片段搜索/复制 | ✅ | ✅ | ✅ | 自动按键展开 ❌。 |
-| 收藏、别名与动作菜单 | ✅ | ✅ | ✅ | 空查询显示收藏；`Ctrl+K` 动作菜单支持打开、定位、复制、固定/取消收藏、切换预览；设置 › General 可增删改别名（路径、URL、应用、复制文本、shell、启动程序、扩展命令，支持 `{query}`）。 |
+| 收藏、别名与动作菜单 | ✅ | ✅ | ✅ | 空查询显示收藏；`Ctrl+K` 动作菜单支持打开、用其他应用打开、定位、复制、复制文件名、复制所在文件夹路径、固定/取消收藏、切换预览；设置 › General 可增删改别名（路径、URL、应用、复制文本、shell、启动程序、扩展命令，支持 `{query}`）。 |
 | 快速预览 | ✅ | ✅ | ✅ | `Ctrl+P` 切换右侧 280px 预览面板：文本片段、图片缩略图/尺寸、文件夹前 40 项、文件大小与修改时间；读取上限 12 KB / 4000 字符。 |
 | 热键录制与随系统启动 | ✅ | 🟡 | ✅ | 设置 › General 提供 `Record shortcut`（录制按键组合并自动应用；Esc 取消）和 `Launch at login`：Linux 写 `~/.config/autostart/kestrel.desktop`，macOS 写 `~/Library/LaunchAgents/dev.kestrel.Kestrel.plist`，Windows 写 `HKCU\\...\\Run`。 |
 | 系统命令 | 🟡 | 🟡 | 🟡 | 锁屏/睡眠/清空回收站按平台调用外部工具，未在所有桌面环境验证。 |
-| 扩展（多命令/声明式动作/JavaScript） | ✅ | 🟡 | 🟡 | 内嵌 QuickJS 运行扩展脚本，不依赖系统 Node/Python；支持预设、`launch_app` 启动本地 Agent、权限校验与 AI 生成 `extension.json` 桥接。 |
+| 扩展（多命令/声明式动作/JavaScript） | ✅ | 🟡 | 🟡 | 内嵌 QuickJS 运行扩展脚本，不依赖系统 Node/Python；支持预设、搜索框内联 `completions` 参数建议（`Tab` 接受/循环，不占结果列表）、`launch_app` 启动本地 Agent、权限校验与 AI 生成 `extension.json` 桥接；脚本在声明权限后可使用受大小/超时上限约束的 `readTextFile`、`fetch` 与持久化 `storage`。 |
 | 全局唤起热键 | 🟡 | 🟡 | ✅ | 切换语义：未聚焦时显示并置前，再次按下（窗口已聚焦时）最小化隐藏。Linux X11 使用 `global-hotkey`；Linux Wayland 使用 XDG `GlobalShortcuts` portal（需要合成器/桌面支持、host app id/桌面条目，并可能要求用户确认；mock 流程已验证）；Windows 使用 `global-hotkey` 的 Win32 `RegisterHotKey` 并已在真实桌面验证 `Alt+Space`。X11/Windows/macOS 通过窗口层级请求置顶；原生 Wayland 只能请求激活/置前，不能强制持续置顶。没有 portal 时可绑定系统快捷键到 `kestrel --show`。 |
 | 单实例 IPC | ✅ | 🟡 | 🟡 | `127.0.0.1:47653`；端口被占用时功能退化但应用仍可使用。 |
 | 主题/强调色/透明度 | ✅ | ✅ | ✅ | 透明需要合成器；不透明时不影响可读性。 |
@@ -38,7 +38,7 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 ## 当前未实现的扩展能力
 
 - 扩展可视化/表单编辑器和在线商店；
-- 扩展脚本的受控文件、网络、异步等宿主 API；
+- 扩展脚本的异步/事件驱动宿主 API 与更细的权限范围；
 - 查询历史与使用统计图；
 - 片段自动按键展开、富文本剪贴板格式；
 - 系统设置搜索；
@@ -64,6 +64,7 @@ data/clipboard.json
 data/clip-images/*.png
 data/extensions/<slug>/extension.json
 data/extension-data/<slug>/
+data/extension-data/<slug>/storage.json
 cache/file-index.json
 cache/extension-cache/<slug>/
 ```
@@ -114,6 +115,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 ## Windows 运行说明
 
 - 应用扫描来源：`%ProgramData%\Microsoft\Windows\Start Menu\Programs`、`%APPDATA%\Microsoft\Windows\Start Menu\Programs`、用户固定任务栏、`%LOCALAPPDATA%\Microsoft\WindowsApps`，以及用户/公共/OneDrive 桌面（深度 2）。每个 `.lnk`/`.url`/`.exe` 条目都识别为应用，失败或重复项按名称去重。
+- 应用匹配会同时索引 `.lnk` 载荷中的目标可执行文件名（例如 `微信.lnk` → `WeChat.exe` 会加入 `wechat` 别名，类似 Windows 开始菜单按应用元数据而非仅显示名搜索的行为）、`.url` 的 URL、以及中文名称的拼音首字母，因此 `微信`、`wechat`、`wx` 都能命中同一个应用。
 - 应用通过 `Action::Launch` 启动：`.lnk`/`.url` 使用 ShellExecute（`open` crate），`.exe` 直接启动并以其所在目录为工作目录；不再走普通文件的 `OpenPath` 分支。
 - 应用图标通过 `SHGetFileInfoW` + `GetIconInfo` + `GetDIBits` 提取为 32×32 RGBA PNG，保存在 `cache/app-icons/<hash>.png`；首次扫描并行提取（COM 按调用线程初始化），之后启动直接复用缓存。没有可用图标的条目回退到统一的类型图标块。
 - 搜索结果按优先级分组排序：计算器 → 系统命令 → 应用程序 → 文件；同一组内按模糊匹配分数和使用频率排序。系统命令（锁屏、睡眠、清空回收站、重新加载、重建索引、退出）支持宽松关键词匹配（如 `trash`、`empty`、`lock s`），命中后排在应用和文件前面；精确关键词（`lock`、`sleep`、`emptytrash`、`quit` 等）优先展示，同时保留下方仍匹配的应用/文件；收藏命中的普通查询排在应用之前。

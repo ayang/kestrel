@@ -35,6 +35,9 @@ pub fn evaluate_query(input: &str) -> Option<CalcResult> {
     if raw.is_empty() || raw.len() > MAX_INPUT {
         return None;
     }
+    if let Some(result) = crate::tools::evaluate(raw) {
+        return Some(result);
+    }
     if let Some(result) = try_unit_conversion(raw) {
         return Some(result);
     }

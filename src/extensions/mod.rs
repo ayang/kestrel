@@ -460,6 +460,7 @@ mod tests {
                         text: String::new(),
                     }],
                     handler: None,
+                    ..Default::default()
                 },
                 Command {
                     id: "write".into(),
@@ -472,6 +473,7 @@ mod tests {
                         text: String::new(),
                     }],
                     handler: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -507,5 +509,22 @@ mod tests {
             ExtensionQuery::Command { command, .. } => assert_eq!(command.id, "write"),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn command_completion_helpers_filter_by_prefix() {
+        let mut extension = multi_command_extension();
+        extension.commands[0].completions =
+            vec!["hello".into(), "help".into(), "world".into()];
+        let command = &extension.commands[0];
+        assert_eq!(
+            extension.first_completion(command, "h").as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extension.completions_for(command, "h", 6),
+            vec!["hello".to_string(), "help".to_string()]
+        );
+        assert!(extension.completions_for(command, "zzz", 6).is_empty());
     }
 }

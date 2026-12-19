@@ -77,6 +77,7 @@ impl Preset {
                 input: InputMode::Optional,
                 actions,
                 handler: None,
+                completions: Vec::new(),
             }],
             dir: Default::default(),
             warnings: Vec::new(),

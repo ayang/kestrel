@@ -105,6 +105,58 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Open the platform's "Open With" chooser when available. Linux desktops do
+/// not expose a portable chooser command, so this falls back to the default
+/// handler there; Windows uses the shell's OpenAs dialog.
+pub fn open_with(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let spawned = Command::new("rundll32.exe")
+            .arg("shell32.dll,OpenAs_RunDLL")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return match spawned {
+            Ok(_) => Ok(()),
+            Err(_) => open_path(path),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = "on run argv\nset f to POSIX file (item 1 of argv)\ntell application \"Finder\" to open f using (choose application)\nend run";
+        let spawned = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return match spawned {
+            Ok(_) => Ok(()),
+            Err(_) => open_path(path),
+        };
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if command_exists("mimeopen") {
+            let spawned = Command::new("mimeopen")
+                .args(["-a", "--"])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if spawned.is_ok() {
+                return Ok(());
+            }
+        }
+        open_path(path)
+    }
+}
+
 /// Spawn a detached application process. Stdio is routed to the null device so
 /// child output can never leak into the launcher (or block it).
 pub fn launch(program: &str, args: &[String], cwd: Option<&Path>) -> Result<(), String> {

@@ -31,8 +31,9 @@ KestrelApp（主线程，egui 事件循环）
 3. 随后重新遍历配置的根目录，期间每 1024 个条目发送 `Progress`，完成后发送 `Finished` 并原子写入缓存。
 4. 手动重建时增加 `job id`；旧任务的事件按 id 丢弃。旧索引在重建期间被清空，UI 显示索引进度。
 5. 索引器 BFS 遍历、不跟随符号链接，跳过隐藏项（可配置）、`node_modules`、`target`、`.git`、`Library`、`AppData` 等目录；`.app`/`.framework` 不深入。条目数达到配置上限即标记 `truncated`。
+6. 全量构建完成后同一线程用 `notify` 递归监听配置根目录；事件静默 350ms 后合并为一批，`collect_updates` 生成增量补丁（存在路径 upsert、失踪路径及子树 removal；新目录递归展开）并通过 channel 发送给 UI。`FileIndex::apply_update` 原地增删条目，延迟约 1.5s 后在后台线程写回缓存。重建索引时会 stop 旧 watcher。
 
-每行文件记录只保存路径、小写名称、相对路径小写、类型、大小、修改时间；匹配时无需重复小写化。
+每行文件记录保存路径、小写名称、相对路径小写、文件名拼音首字母、类型、大小、修改时间；匹配时无需重复小写化或重新转换拼音。
 
 ### 搜索
 
@@ -43,9 +44,15 @@ KestrelApp（主线程，egui 事件循环）
 - 剪贴板关键字、片段关键字、`settings`/`preferences`；
 - 内置系统命令、别名关键字（`{query}` 模板替换）、网页搜索关键字；
 - 空查询：收藏项 → 常用应用 → 设置入口；
-- 普通查询：计算器结果（最高分）→ 系统命令 → 收藏/应用 → 文件 → 回退网页搜索。
+- 普通查询：计算器/内联工具结果（最高分）→ 系统命令 → 收藏/应用 → 文件 → 回退网页搜索。
 
-普通结果使用模糊匹配分数并加使用频率/最近使用加成。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。没有结果且启用回退时，会生成网页搜索条目。
+普通结果使用模糊匹配分数并加使用频率/最近使用加成。ASCII 查询除了匹配名称/元数据原文，还会匹配预计算的中文拼音首字母串（应用在扫描时生成，文件在索引/缓存中保存），因此 `wx` 可以发现「微信」。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。没有结果且启用回退时，会生成网页搜索条目。
+
+### 内联补全
+
+- `complete::matches(query, config, extensions)` 只做“当前查询是候选完整文本的前缀”匹配，候选来自别名关键字、已启用扩展的命令/菜单关键字、当前匹配命令的参数 `completions` 和内置小工具语法。
+- 补全不进入搜索结果：UI 在搜索框文字后绘制淡色虚影与 `Tab` 键帽，通过 `app.rs` 的 `complete_inline` 处理 `Tab` 接受与候选循环；一旦继续编辑即清除循环状态。
+- 结果列表始终只由 `core_search` / `extension_search` 产生，不会因为补全多出额外行。
 
 ### 扩展
 
@@ -55,11 +62,12 @@ KestrelApp（主线程，egui 事件循环）
    - 扩展级关键字在多命令扩展中返回命令菜单项。
 3. 选择命令后：
    - 声明式命令在本地按顺序校验权限并生成 `Effect`（复制、打开 URL/路径、启动应用、通知）；
-   - JavaScript 命令在 `kestrel-extension` worker 线程中用内嵌 QuickJS 执行 `main.js` 的 handler，通过 `kestrel.*` 或返回的 `actions` 产生动作，再统一做权限校验；
+   - JavaScript 命令在 `kestrel-extension` worker 线程中用内嵌 QuickJS 执行 `main.js` 的 handler，通过 `kestrel.*` 或返回的 `actions` 产生动作，再统一做权限校验；声明权限后还可同步调用受大小/超时上限约束的 `readTextFile`、`fetch` 和持久化 `storage`（`data/extension-data/<id>/storage.json`）；
    - UI 收到 `RunOutcome` 后应用效果并写入活动日志。
 4. `launch_app` 按应用名称解析已扫描应用，或用 `program` + `args` 直接启动可执行文件；不经过 shell，不拼接命令字符串。
+5. 命令声明 `completions` 时，`extension_search` 在关键字命中后附加重排过（前缀优先、模糊其次）的建议项；Enter 直接以该参数执行，`Tab` 用 `Extension::first_completion` 补全第一个前缀匹配。
 
-关键状态机位于 `app.rs` 的 `start_extension_command` / `poll_extension_events` / `apply_extension_outcome`。UI 不等待后台脚本完成；扩展脚本只能通过受限的 `kestrel` API 产生动作，最终权限检查由 Rust 侧执行。
+关键状态机位于 `app.rs` 的 `start_extension_command` / `poll_extension_events` / `apply_extension_outcome`。UI 不等待后台脚本完成；扩展脚本只能通过受限的 `kestrel` API 产生动作，最终权限检查由 Rust 侧执行，文件/网络/存储在 Rust 侧同样校验权限与上限。
 
 ### 剪贴板
 

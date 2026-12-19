@@ -929,11 +929,22 @@ fn normal_results(
     for app in apps {
         let name_score = fuzzy_scratch.score_terms(&query_lower, &app.name_lower);
         let all_score = fuzzy_scratch.score_terms(&query_lower, &app.search_lower);
-        let score = match (name_score, all_score) {
-            (Some(name), Some(all)) => name.max(all * 0.85),
-            (Some(name), None) => name,
-            (None, Some(all)) => all * 0.85,
-            (None, None) => continue,
+        let pinyin_score = if query_lower.is_ascii() && !app.pinyin_lower.is_empty() {
+            fuzzy_scratch
+                .score_terms(&query_lower, &app.pinyin_lower)
+                .map(|score| score * 0.9)
+        } else {
+            None
+        };
+        let score = match (name_score, all_score, pinyin_score) {
+            (Some(name), Some(all), Some(pinyin)) => name.max(all * 0.85).max(pinyin),
+            (Some(name), Some(all), None) => name.max(all * 0.85),
+            (Some(name), None, Some(pinyin)) => name.max(pinyin),
+            (Some(name), None, None) => name,
+            (None, Some(all), Some(pinyin)) => (all * 0.85).max(pinyin),
+            (None, Some(all), None) => all * 0.85,
+            (None, None, Some(pinyin)) => pinyin,
+            (None, None, None) => continue,
         };
         app_hits.push((score, app));
     }
@@ -1465,6 +1476,7 @@ mod tests {
             name: name.into(),
             name_lower: name.to_lowercase(),
             search_lower: format!("{} {}", name.to_lowercase(), name.to_lowercase()),
+            pinyin_lower: crate::pinyin::initials_lower(name),
             path: PathBuf::from(format!("/Applications/{name}.app")),
             launch: None,
             keywords: String::new(),
@@ -1478,6 +1490,7 @@ mod tests {
                 path: PathBuf::from("/home/user/Documents/budget.xlsx"),
                 name_lower: "budget.xlsx".into(),
                 rel_lower: "documents/budget.xlsx".into(),
+                pinyin_lower: String::new(),
                 is_dir: false,
                 size: 10,
                 modified: 0,
@@ -1527,6 +1540,7 @@ mod tests {
                 path: PathBuf::from("/home/user/notes.txt"),
                 name_lower: "notes.txt".into(),
                 rel_lower: "notes.txt".into(),
+                pinyin_lower: String::new(),
                 is_dir: false,
                 size: 10,
                 modified: 0,
@@ -1772,6 +1786,7 @@ mod tests {
                 path: PathBuf::from("/home/user/notes.txt"),
                 name_lower: "notes.txt".into(),
                 rel_lower: "notes.txt".into(),
+                pinyin_lower: String::new(),
                 is_dir: false,
                 size: 10,
                 modified: 0,
@@ -1906,6 +1921,7 @@ mod tests {
                 path: PathBuf::from("/home/user/budget.txt"),
                 name_lower: "budget.txt".into(),
                 rel_lower: "budget.txt".into(),
+                pinyin_lower: String::new(),
                 is_dir: false,
                 size: 10,
                 modified: 0,
@@ -2019,5 +2035,51 @@ mod tests {
             std::path::Path::new("/tmp/demo.desktop"),
         );
         assert!(entry.is_some());
+    }
+
+    #[test]
+    fn pinyin_initials_match_chinese_apps_and_files() {
+        let config = Config::default();
+        let apps = vec![app("微信")];
+        let result = core_search(
+            "wx",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|item| item.kind == ItemKind::Application && item.title == "微信"),
+            "{:?}",
+            result.items.iter().map(|item| &item.title).collect::<Vec<_>>()
+        );
+        let files = FileIndex {
+            entries: vec![FileEntry {
+                path: PathBuf::from("/home/user/微信.txt"),
+                name_lower: "微信.txt".into(),
+                rel_lower: "微信.txt".into(),
+                pinyin_lower: "wx.txt".into(),
+                is_dir: false,
+                size: 1,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        };
+        let result = core_search(
+            "wx",
+            &config,
+            &[],
+            &files,
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert!(result.items.iter().any(|item| item.title == "微信.txt"));
     }
 }

@@ -15,7 +15,8 @@
       "description": "Convert the query to uppercase and copy it",
       "keywords": ["text upper"],
       "input": "required",
-      "handler": "upper"
+      "handler": "upper",
+      "completions": ["hello", "world"]
     },
     {
       "id": "reverse",

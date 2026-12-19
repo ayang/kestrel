@@ -27,6 +27,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 open = "5"
 crossbeam-channel = "0.5"
 rquickjs = "0.11"
+notify = "8.2"
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

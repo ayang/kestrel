@@ -11,8 +11,12 @@ pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub name_lower: String,
-    /// Combined lowercase text used for fuzzy matching.
+    /// Combined lowercase text used for fuzzy matching (localized names,
+    /// keywords, executable names and other metadata).
     pub search_lower: String,
+    /// Lowercase pinyin initials of the searchable text, so ASCII queries such
+    /// as `wx` can match `微信`.
+    pub pinyin_lower: String,
     pub path: PathBuf,
     /// Present when the application can be spawned directly (Linux `.desktop`).
     pub launch: Option<LaunchSpec>,
@@ -150,6 +154,8 @@ fn collect_files_with_extension(dir: &Path, extension: &str, depth: u8, out: &mu
 /// or malformed entries.
 pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
     let mut name: Option<String> = None;
+    let mut localized_names: HashMap<String, String> = HashMap::new();
+    let mut extra_search: Vec<String> = Vec::new();
     let mut exec: Option<String> = None;
     let mut icon: Option<String> = None;
     let mut keywords = String::new();
@@ -186,16 +192,38 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
             "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
             "Type" => entry_type = value.to_string(),
             "TryExec" => try_exec = Some(value.to_string()),
-            _ => {}
+            _ => {
+                // Localized variants such as `Name[zh_CN]`, plus generic
+                // names and comments are useful search aliases even when the
+                // desktop uses a different language than ours.
+                if let Some(inner) = key.strip_prefix("Name[").and_then(|k| k.strip_suffix(']')) {
+                    if !value.is_empty() {
+                        localized_names.insert(inner.to_string(), value.to_string());
+                        extra_search.push(value.to_string());
+                    }
+                } else if key.starts_with("GenericName")
+                    || key.starts_with("Comment")
+                    || key.starts_with("X-GNOME-FullName")
+                {
+                    if !value.is_empty() && !value.eq_ignore_ascii_case("true") {
+                        extra_search.push(value.to_string());
+                    }
+                } else if let Some(rest) = key.strip_prefix("Keywords[") {
+                    if rest.ends_with(']') && !value.is_empty() {
+                        extra_search.push(value.replace(';', " "));
+                    }
+                }
+            }
         }
     }
     if no_display || hidden || entry_type != "Application" {
         return None;
     }
-    let name = name?.trim().to_string();
-    if name.is_empty() {
+    let default_name = name?.trim().to_string();
+    if default_name.is_empty() {
         return None;
     }
+    let name = localized_name_for_locale(&localized_names).unwrap_or(default_name);
     if let Some(try_exec) = &try_exec {
         if !try_exec.is_empty() && !open::command_exists(try_exec) {
             return None;
@@ -216,26 +244,75 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
             cwd: None,
         })
     };
+    let program = launch
+        .as_ref()
+        .map(|spec| spec.program.as_str())
+        .unwrap_or("");
     let mut search = format!(
         "{name} {}",
         path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
     );
+    for value in &extra_search {
+        search.push(' ');
+        search.push_str(value);
+    }
     if !keywords.is_empty() {
         search.push(' ');
         search.push_str(&keywords);
     }
+    if let Some(stem) = Path::new(program)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+    {
+        if !stem.is_empty() && !search.to_lowercase().contains(&stem.to_lowercase()) {
+            search.push(' ');
+            search.push_str(stem);
+        }
+    }
     let icon_path = icon.as_deref().and_then(resolve_icon_file);
     let id = format!("app:{}", path.display());
+    let search = search.to_lowercase();
     Some(AppEntry {
         id,
         name_lower: name.to_lowercase(),
-        search_lower: search.to_lowercase(),
+        pinyin_lower: crate::pinyin::initials_lower(&search),
+        search_lower: search,
         name,
         path: path.to_path_buf(),
         launch,
         keywords,
         icon_path,
     })
+}
+
+/// Select the user's locale variant such as `Name[zh_CN]`, falling back to the
+/// language-only key (`Name[zh]`).
+fn localized_name_for_locale(names: &HashMap<String, String>) -> Option<String> {
+    let raw = std::env::var("LC_ALL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|value| !value.is_empty()))
+        .or_else(|| std::env::var("LANG").ok().filter(|value| !value.is_empty()))?;
+    let base = raw
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("");
+    if base.is_empty() || base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix") {
+        return None;
+    }
+    if let Some(value) = names
+        .iter()
+        .find_map(|(locale, value)| locale.eq_ignore_ascii_case(base).then(|| value.clone()))
+    {
+        return Some(value);
+    }
+    let language = base.split('_').next().unwrap_or(base);
+    names
+        .iter()
+        .find_map(|(locale, value)| locale.eq_ignore_ascii_case(language).then(|| value.clone()))
 }
 
 #[derive(Clone, Debug)]
@@ -900,15 +977,21 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
         if is_app {
-            if let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) {
-                let name = name.to_string();
-                let search = format!("{name} {name}");
+            if let Some(fallback_name) = path.file_stem().and_then(|stem| stem.to_str()) {
+                let metadata = macos_app_metadata(&path, fallback_name);
+                let name = metadata.display_name;
+                let search = format!(
+                    "{fallback_name} {name} {}",
+                    metadata.search_extra.join(" ")
+                )
+                .to_lowercase();
                 let id = format!("app:{}", path.display());
                 let icon_path = macos_app_icon(&path);
                 out.push(AppEntry {
                     id,
                     name_lower: name.to_lowercase(),
-                    search_lower: search.to_lowercase(),
+                    pinyin_lower: crate::pinyin::initials_lower(&search),
+                    search_lower: search,
                     name,
                     path,
                     launch: None,
@@ -919,6 +1002,86 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
         } else {
             scan_macos_dir(&path, depth - 1, out);
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacAppMetadata {
+    display_name: String,
+    search_extra: Vec<String>,
+}
+
+/// Read bundle metadata from `Info.plist` and localized `InfoPlist.strings`
+/// files. The shell search knows an app by its display name as well as its
+/// executable/product name; macOS bundles carry the same information.
+#[cfg(target_os = "macos")]
+fn macos_app_metadata(app_path: &Path, fallback_name: &str) -> MacAppMetadata {
+    let mut display_name = fallback_name.to_string();
+    let mut search_extra: Vec<String> = Vec::new();
+    let contents = app_path.join("Contents");
+    if let Ok(bytes) = fs::read(contents.join("Info.plist")) {
+        if let Ok(info) = plist::Value::from_reader(std::io::Cursor::new(bytes)) {
+            if let Some(dict) = info.as_dictionary() {
+                let get = |key: &str| {
+                    dict.get(key)
+                        .and_then(|value| value.as_string())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                };
+                if let Some(display) = get("CFBundleDisplayName") {
+                    display_name = display.clone();
+                    search_extra.push(display);
+                } else if let Some(name) = get("CFBundleName") {
+                    display_name = name.clone();
+                    search_extra.push(name);
+                }
+                for key in [
+                    "CFBundleName",
+                    "CFBundleExecutable",
+                    "CFBundleIdentifier",
+                ] {
+                    if let Some(value) = get(key) {
+                        search_extra.push(value);
+                    }
+                }
+            }
+        }
+    }
+    // Localized display names live in Resources/<lang>.lproj/InfoPlist.strings.
+    let resources = contents.join("Resources");
+    if let Ok(entries) = fs::read_dir(&resources) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("lproj") {
+                continue;
+            }
+            let strings = path.join("InfoPlist.strings");
+            let Ok(text) = fs::read_to_string(&strings) else {
+                continue;
+            };
+            for line in text.lines() {
+                let Some((key, rest)) = line.split_once('=') else {
+                    continue;
+                };
+                if key.trim() != "CFBundleDisplayName" && key.trim() != "CFBundleName" {
+                    continue;
+                }
+                let value = rest
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim()
+                    .trim_matches('"')
+                    .trim();
+                if !value.is_empty() {
+                    search_extra.push(value.to_string());
+                }
+            }
+        }
+    }
+    MacAppMetadata {
+        display_name,
+        search_extra,
     }
 }
 
@@ -1173,10 +1336,35 @@ fn derive_windows_entries(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
             args: Vec::new(),
             cwd: path.parent().map(Path::to_path_buf),
         });
+        let mut search = format!("{name} {name}");
+        // Windows' shell search knows shortcuts by their target executable's
+        // name as well as the localized shortcut label (for example a Chinese
+        // `微信.lnk` pointing at `WeChat.exe` is found by typing `wechat`).
+        // Extract target executable hints from the shortcut payload so our
+        // index does the same.
+        if ext == "lnk" {
+            if let Ok(bytes) = fs::read(&path) {
+                for hint in extract_lnk_hints(&bytes) {
+                    search.push(' ');
+                    search.push_str(&hint);
+                }
+            }
+        } else if ext == "url" {
+            if let Ok(text) = fs::read_to_string(&path) {
+                for line in text.lines() {
+                    if let Some(url) = line.strip_prefix("URL=") {
+                        search.push(' ');
+                        search.push_str(url.trim());
+                    }
+                }
+            }
+        }
+        let search = search.to_lowercase();
         out.push(AppEntry {
             id: format!("app:{}", path.display()),
             name_lower: name.to_ascii_lowercase(),
-            search_lower: name.to_ascii_lowercase(),
+            pinyin_lower: crate::pinyin::initials_lower(&search),
+            search_lower: search,
             name,
             path,
             launch,
@@ -1184,6 +1372,100 @@ fn derive_windows_entries(dir: &Path, depth: u8, out: &mut Vec<AppEntry>) {
             icon_path: None,
         });
     }
+}
+
+/// Scan the printable strings inside a Windows `.lnk` file for target
+/// executable names. Shortcuts store paths in both UTF-16LE and ANSI forms, so
+/// decoding both covers shortcuts created by different Windows versions
+/// without depending on shell COM APIs at index time.
+#[allow(dead_code)]
+fn extract_lnk_hints(bytes: &[u8]) -> Vec<String> {
+    let mut strings: Vec<String> = Vec::new();
+    // UTF-16LE printable runs.
+    let mut current: Vec<u8> = Vec::new();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        let low = bytes[index];
+        let high = bytes[index + 1];
+        if high == 0 && (0x20..0x7f).contains(&low) {
+            current.push(low);
+            index += 2;
+        } else {
+            if current.len() >= 4 {
+                if let Ok(text) = String::from_utf8(current.clone()) {
+                    strings.push(text);
+                }
+            }
+            current.clear();
+            index += 2;
+        }
+    }
+    if current.len() >= 4 {
+        if let Ok(text) = String::from_utf8(current) {
+            strings.push(text);
+        }
+    }
+    // Printable ASCII runs are also present in older shortcuts.
+    let mut current: Vec<u8> = Vec::new();
+    for &byte in bytes {
+        if (0x20..0x7f).contains(&byte) {
+            current.push(byte);
+        } else {
+            if current.len() >= 4 {
+                if let Ok(text) = String::from_utf8(current.clone()) {
+                    strings.push(text);
+                }
+            }
+            current.clear();
+        }
+    }
+    if current.len() >= 4 {
+        if let Ok(text) = String::from_utf8(current) {
+            strings.push(text);
+        }
+    }
+    let mut hints: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for text in strings {
+        for token in text.split(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\0') {
+            let token = token.trim_matches(|ch: char| ch == ',' || ch == ';');
+            if token.len() < 3 || token.len() > 260 {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            let executable = [".exe", ".com", ".bat", ".cmd"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix));
+            let value = if executable {
+                let trimmed = token.replace('\\', "/");
+                let file_name = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+                file_name
+                    .rsplit_once('.')
+                    .map(|(stem, _)| stem)
+                    .unwrap_or(file_name)
+                    .to_string()
+            } else if let Some(before) = lower.split_once(".exe").map(|(before, _)| before) {
+                let trimmed = before.replace('\\', "/");
+                trimmed
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else {
+                continue;
+            };
+            if value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ' || ch == '_' || ch == '-')
+                && value.chars().any(|ch| ch.is_alphabetic())
+                && seen.insert(value.to_lowercase())
+            {
+                hints.push(value);
+            }
+        }
+    }
+    hints
 }
 
 #[cfg(windows)]
@@ -1504,5 +1786,38 @@ mod tests {
         assert_eq!(lower, upper);
         assert_ne!(lower, other);
         assert!(lower.ends_with("app-icons") || lower.parent().unwrap().ends_with("app-icons"));
+    }
+
+    #[test]
+    fn localized_desktop_names_and_exec_names_are_searchable() {
+        let text = "[Desktop Entry]\nType=Application\nName=WeChat\nName[zh_CN]=微信\n\
+GenericName=Chat\nExec=/opt/wechat/bin/wechat %U\nComment=Instant messaging\n";
+        let entry = parse_desktop_entry(text, Path::new("/tmp/com.tencent.wechat.desktop"))
+            .expect("desktop entry should parse");
+        assert!(entry.search_lower.contains("wechat"));
+        assert!(entry.search_lower.contains("微信"));
+        assert!(entry.search_lower.contains("messaging"));
+        assert!(
+            entry.pinyin_lower.contains("wx"),
+            "pinyin initials missing: {}",
+            entry.pinyin_lower
+        );
+        assert!(entry.name == "WeChat" || entry.name == "微信");
+    }
+
+    #[test]
+    fn lnk_hints_include_target_executable_stem() {
+        let path = r"C:\Program Files\Tencent\WeChat\WeChat.exe";
+        let mut bytes = Vec::new();
+        for unit in path.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes.push(0);
+        let hints = extract_lnk_hints(&bytes);
+        assert!(
+            hints.iter().any(|hint| hint.eq_ignore_ascii_case("WeChat")),
+            "hints: {hints:?}"
+        );
     }
 }
