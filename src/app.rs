@@ -5505,10 +5505,6 @@ fn install_drag_region(ctx: &Context, ui: &Ui, id: &str) -> bool {
     started
 }
 
-/// Return the logical origin and size of the X11 RandR monitor containing the
-/// given physical point, falling back to the primary monitor. Wayland does not
-/// expose global window coordinates.
-#[cfg(all(unix, not(target_os = "macos")))]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn x11_raise_and_focus(frame: &eframe::Frame) {
     use raw_window_handle::HasWindowHandle;
@@ -5553,6 +5549,10 @@ fn x11_raise_and_focus(frame: &eframe::Frame) {
     let _ = connection.flush();
 }
 
+/// Return the logical origin and size of the X11 RandR monitor containing the
+/// given physical point, falling back to the primary monitor. Wayland does not
+/// expose global window coordinates.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn x11_monitor_bounds_at(x: f64, y: f64, ppp: f32) -> Option<(Pos2, Vec2)> {
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::ConnectionExt as _;

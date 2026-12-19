@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 type ToggleCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
-type SettingsCallback = Arc<dyn Fn() + Send + Sync>;
+type SettingsCallback = Arc<dyn Fn(Option<String>) + Send + Sync>;
 type QuitCallback = Arc<dyn Fn() + Send + Sync>;
 
 const CLSID_TASKBAR_LIST: GUID =
@@ -321,7 +321,7 @@ unsafe fn show_context_menu(state: &TrayState) {
     PostMessageW(state.hwnd, WM_NULL, 0, 0);
     match command {
         MENU_SHOW_HIDE => (state.toggle)(None),
-        MENU_SETTINGS => (state.settings)(),
+        MENU_SETTINGS => (state.settings)(None),
         MENU_QUIT => (state.quit)(),
         _ => {}
     }
@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn tray_window_creates_and_destroys_the_icon() {
         let toggle: ToggleCallback = Arc::new(|_| {});
-        let settings: SettingsCallback = Arc::new(|| {});
+        let settings: SettingsCallback = Arc::new(|_| {});
         let quit: QuitCallback = Arc::new(|| {});
         let hwnd = unsafe {
             create_tray_window(toggle, settings, quit).expect("tray window should be created")
