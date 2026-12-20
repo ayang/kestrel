@@ -21,6 +21,7 @@ use crate::extensions::engine::{self, Effect, RunOutcome};
 use crate::extensions::presets;
 use crate::extensions::{Extension, ExtensionManager};
 use crate::fileindex::{self, FileIndex, IndexConfig};
+use crate::i18n::tr;
 use crate::ipc::{self, IpcMessage};
 use crate::model::{Action, ItemKind, LauncherItem, SettingsTab};
 use crate::platform::apps::{self, AppEntry};
@@ -80,7 +81,34 @@ struct HotkeyGuard {
     key: egui::Key,
     text: Option<String>,
     until: Instant,
-    released_at: Option<Instant>,
+    last_activity: Instant,
+    released: bool,
+}
+
+fn guard_text_matches(guard_text: Option<&str>, text: &str) -> bool {
+    let Some(expected) = guard_text else {
+        return false;
+    };
+    if expected.is_empty() || text.is_empty() {
+        return false;
+    }
+    if expected == " " {
+        return text.chars().all(|ch| ch == ' ');
+    }
+    if expected.chars().count() == 1 {
+        let expected = expected.chars().next().unwrap_or('\0');
+        return text.chars().all(|ch| ch.eq_ignore_ascii_case(&expected));
+    }
+    text.eq_ignore_ascii_case(expected)
+}
+
+fn ime_event_text(event: &egui::ImeEvent) -> Option<&str> {
+    match event {
+        egui::ImeEvent::Preedit(text) | egui::ImeEvent::Commit(text) if !text.is_empty() => {
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -212,11 +240,15 @@ fn tray_toggle_should_hide(hidden: bool, minimized: Option<bool>) -> bool {
     !hidden && minimized != Some(true)
 }
 
-fn clipboard_shortcut_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Cmd+Shift+V"
-    } else {
-        "Ctrl+Shift+V"
+fn hotkey_keys_pressed(spec: &str) -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        crate::platform::hotkey::hotkey_keys_pressed(spec).unwrap_or(false)
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = spec;
+        false
     }
 }
 
@@ -296,7 +328,7 @@ enum PaletteCommand {
 
 impl PaletteCommand {
     fn label(self, pinned: bool) -> &'static str {
-        match self {
+        tr(match self {
             PaletteCommand::Open => "Open",
             PaletteCommand::OpenWith => "Open with…",
             PaletteCommand::Reveal => "Reveal in file manager",
@@ -311,7 +343,7 @@ impl PaletteCommand {
                 }
             }
             PaletteCommand::TogglePreview => "Toggle preview",
-        }
+        })
     }
 }
 
@@ -358,7 +390,7 @@ impl AliasActionKind {
     ];
 
     fn label(self) -> &'static str {
-        match self {
+        tr(match self {
             AliasActionKind::Path => "Path",
             AliasActionKind::Url => "URL",
             AliasActionKind::App => "Application",
@@ -366,7 +398,7 @@ impl AliasActionKind {
             AliasActionKind::Shell => "Shell",
             AliasActionKind::Launch => "Launch",
             AliasActionKind::Extension => "Extension",
-        }
+        })
     }
 
     fn of(action: &ShortcutAction) -> Self {
@@ -445,13 +477,24 @@ impl AliasActionKind {
             }
         }
     }
+
+    fn target_hint(self) -> &'static str {
+        tr(match self {
+            AliasActionKind::Path => "Folder or file path (~/Documents)",
+            AliasActionKind::Url => "https://example.com/search?q={query}",
+            AliasActionKind::App => "Application name",
+            AliasActionKind::Copy => "Text to copy (supports {query})",
+            AliasActionKind::Shell => "Shell command (supports {query})",
+            AliasActionKind::Launch => "Program and arguments (supports {query})",
+            AliasActionKind::Extension => "extension-id:command-id",
+        })
+    }
 }
 
 #[derive(Default)]
 struct KeyActions {
     quit: bool,
     settings: bool,
-    clipboard: bool,
     escape: bool,
     copy: bool,
     reveal: bool,
@@ -487,6 +530,10 @@ pub struct KestrelApp {
     last_search_ms: f32,
     scroll_to_selected: bool,
     results_scroll_generation: u64,
+    /// Snapshot of `config.disable_search_ime` taken at startup. Changing the
+    /// option requires a restart because recreating the winit IME context on
+    /// X11 while the window is already focused can leave XIM without focus.
+    search_ime_disabled: bool,
     input_focus_pending: bool,
     preview_open: bool,
     preview_cache: Option<PreviewData>,
@@ -561,6 +608,7 @@ pub struct KestrelApp {
     wayland_fallback_token: Option<String>,
     pending_activation: Option<(String, Instant)>,
     hotkey_guard: Option<HotkeyGuard>,
+    pending_hotkey_show: Option<Instant>,
     last_show_at: Instant,
     auto_hide_at: Option<Instant>,
     config_dirty: bool,
@@ -580,6 +628,7 @@ impl KestrelApp {
         let _ = paths::ensure_app_dirs();
         let mut config = Config::load();
         config.sanitize();
+        crate::i18n::set_language(crate::i18n::Language::from_config(&config.language));
         let apps = Vec::new();
         let mut usage = UsageStore::load();
         usage.prune(5_000);
@@ -739,6 +788,7 @@ impl KestrelApp {
         }
 
         let now = Instant::now();
+        let search_ime_disabled = config.disable_search_ime;
         let settings_hotkey = config.hotkey.clone();
         let settings_roots = config.file_roots.join("\n");
         let settings_app_dirs = config.app_dirs.join("\n");
@@ -768,6 +818,7 @@ impl KestrelApp {
             section: String::new(),
             last_search_ms: 0.0,
             scroll_to_selected: false,
+            search_ime_disabled,
             results_scroll_generation: 0,
             input_focus_pending: true,
             preview_open: false,
@@ -832,6 +883,7 @@ impl KestrelApp {
             wayland_surface_ptr: None,
             wayland_fallback_token: None,
             pending_activation: None,
+            pending_hotkey_show: None,
             hotkey_guard: None,
             last_show_at: now,
             auto_hide_at: None,
@@ -875,7 +927,8 @@ impl KestrelApp {
             });
         if let Err(error) = spawned {
             self.apps_scanning = false;
-            let message = format!("Could not start the application scan: {error}");
+            let message = tr("Could not start the application scan: {error}")
+                .replace("{error}", &error.to_string());
             eprintln!("kestrel: {message}");
             if self.in_settings {
                 self.settings_message = Some(SettingsMessage {
@@ -905,18 +958,21 @@ impl KestrelApp {
                                 AppScanNotice::Silent => {}
                                 AppScanNotice::SettingsScanned => {
                                     self.settings_message = Some(SettingsMessage {
-                                        text: format!("Scanned {} applications", self.apps.len()),
+                                        text: tr("Scanned {} applications").replacen(
+                                            "{}",
+                                            &self.apps.len().to_string(),
+                                            1,
+                                        ),
                                         error: false,
                                     });
                                 }
                                 AppScanNotice::SettingsRefreshed => {
-                                    self.settings_message = Some(SettingsMessage {
-                                        text: format!(
-                                            "Refreshed applications · {} installed",
-                                            self.apps.len()
-                                        ),
-                                        error: false,
-                                    });
+                                    self.settings_message =
+                                        Some(SettingsMessage {
+                                            text: tr("Refreshed applications · {} installed")
+                                                .replacen("{}", &self.apps.len().to_string(), 1),
+                                            error: false,
+                                        });
                                 }
                             }
                         } else {
@@ -1128,7 +1184,8 @@ impl KestrelApp {
                     self.global_notice = None;
                     self.hotkey.error = None;
                     eprintln!("kestrel: Wayland shortcut active: {trigger}");
-                    let message = format!("Wayland shortcut active: {trigger}");
+                    let message =
+                        tr("Wayland shortcut active: {trigger}").replace("{trigger}", &trigger);
                     if self.in_settings {
                         self.settings_message = Some(SettingsMessage {
                             text: message,
@@ -1190,7 +1247,7 @@ impl KestrelApp {
         let trimmed = query.trim().to_string();
         if let Some(outcome) = self
             .file_search_cache
-            .get(&(self.file_search_generation, trimmed.clone()))
+            .get(&(self.file_search_generation, query.clone()))
             .cloned()
         {
             self.apply_file_search_outcome(&query, outcome);
@@ -1222,7 +1279,7 @@ impl KestrelApp {
             let _ = self.file_search_tx.send(FileSearchJob {
                 job,
                 generation: self.file_search_generation,
-                query: trimmed,
+                query,
                 config: self.config.clone(),
                 files: self.files.clone(),
                 usage: self.usage.clone(),
@@ -1262,7 +1319,7 @@ impl KestrelApp {
         while let Ok(message) = self.file_search_rx.try_recv() {
             if message.job != self.file_search_job
                 || message.generation != self.file_search_generation
-                || message.query != self.query.trim()
+                || message.query != self.query
             {
                 continue;
             }
@@ -1428,7 +1485,7 @@ impl KestrelApp {
         if command.handler.is_some() {
             let ext_id = extension.id.clone();
             let cmd_id = command.id.clone();
-            self.pending_action = Some(format!("Running {}…", command.name));
+            self.pending_action = Some(tr("Running {}…").replacen("{}", &command.name, 1));
             let tx = self.ext_tx.clone();
             let worker_ctx = ctx.clone();
             let spawn_result = std::thread::Builder::new()
@@ -1446,7 +1503,8 @@ impl KestrelApp {
                 self.pending_action = None;
                 self.show_toast(
                     ToastKind::Error,
-                    format!("Could not start the extension worker: {error}"),
+                    tr("Could not start the extension worker: {error}")
+                        .replace("{error}", &error.to_string()),
                 );
             }
             ctx.request_repaint();
@@ -1461,7 +1519,7 @@ impl KestrelApp {
     }
 
     fn schedule_auto_paste(&self) {
-        if !self.config.auto_paste {
+        if !self.config.auto_paste || !clipboard::auto_paste_supported() {
             return;
         }
         std::thread::spawn(|| {
@@ -1740,16 +1798,18 @@ impl KestrelApp {
             {
                 return Some(CompletionHint {
                     suffix: String::new(),
-                    label: format!("Tab {}/{}", cycle.index + 1, cycle.candidates.len()),
+                    label: tr("Tab {}/{}")
+                        .replacen("{}", &(cycle.index + 1).to_string(), 1)
+                        .replacen("{}", &cycle.candidates.len().to_string(), 1),
                 });
             }
         }
         let matches = complete::matches(&self.query, &self.config, &self.extensions);
         let first = matches.first()?;
         let label = if matches.len() > 1 {
-            format!("Tab 1/{}", matches.len())
+            tr("Tab 1/{}").replacen("{}", &matches.len().to_string(), 1)
         } else {
-            "Tab".to_string()
+            tr("Tab").to_string()
         };
         Some(CompletionHint {
             suffix: first.suffix.clone(),
@@ -2025,11 +2085,6 @@ impl KestrelApp {
         }
     }
 
-    fn open_clipboard_history(&mut self, ctx: &Context) {
-        let query = format!("{} ", self.config.clipboard_keyword.trim());
-        self.set_query(ctx, &query);
-    }
-
     fn reload_all(&mut self, ctx: &Context) {
         let old_hotkey = self.config.hotkey.clone();
         let mut config = Config::load();
@@ -2064,7 +2119,7 @@ impl KestrelApp {
             .find(|preset| preset.id == preset_id)
         else {
             self.settings_message = Some(SettingsMessage {
-                text: format!("Unknown preset `{preset_id}`"),
+                text: tr("Unknown preset `{}`").replacen("{}", preset_id, 1),
                 error: true,
             });
             return;
@@ -2074,7 +2129,7 @@ impl KestrelApp {
                 self.icon_cache.clear();
                 self.icon_failed.clear();
                 self.settings_message = Some(SettingsMessage {
-                    text: format!("Installed preset “{}”", preset.name),
+                    text: tr("Installed preset “{}”").replacen("{}", preset.name, 1),
                     error: false,
                 });
             }
@@ -2113,9 +2168,10 @@ impl KestrelApp {
                 self.icon_cache.clear();
                 self.icon_failed.clear();
                 self.settings_message = Some(SettingsMessage {
-                    text: format!(
-                        "Installed “{name}” (disabled). Review the permissions and enable it when ready."
-                    ),
+                    text: tr(
+                        "Installed “{name}” (disabled). Review the permissions and enable it when ready.",
+                    )
+                    .replace("{name}", &name),
                     error: false,
                 });
             }
@@ -2147,9 +2203,11 @@ impl KestrelApp {
     }
 
     fn show_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        let text: String = text.into();
+        let text = crate::i18n::tr(&text).to_string();
         self.toast = Some(Toast {
             kind,
-            text: text.into(),
+            text,
             created: Instant::now(),
         });
     }
@@ -2212,6 +2270,7 @@ impl KestrelApp {
         self.pending_placement = None;
         self.pending_activation = None;
         self.hotkey_guard = None;
+        self.pending_hotkey_show = None;
         // X11/Windows minimize the window so the native event loop keeps
         // delivering wake events. On Wayland winit has no unmap operation and
         // ignores Visible/Minimized(false), so do NOT minimize: once minimized
@@ -2265,6 +2324,7 @@ impl KestrelApp {
     }
 
     fn show_window(&mut self, ctx: &Context) {
+        self.pending_hotkey_show = None;
         self.hidden = false;
         self.hidden_focus_lost = false;
         self.in_settings = false;
@@ -2593,15 +2653,14 @@ impl KestrelApp {
                 let text = if portal {
                     self.pending_portal_hotkey = Some(spec.clone());
                     self.settings_hotkey = spec.clone();
-                    format!(
-                        "Requesting {} from the desktop's GlobalShortcuts portal — confirm it in \
-                         the system dialog",
-                        hotkey::display_hotkey(&spec)
+                    tr(
+                        "Requesting {} from the desktop's GlobalShortcuts portal — confirm it in the system dialog",
                     )
+                    .replacen("{}", &hotkey::display_hotkey(&spec), 1)
                 } else {
                     self.config.hotkey = spec.clone();
                     self.settings_hotkey = spec.clone();
-                    format!("Global hotkey set to {}", hotkey::display_hotkey(&spec))
+                    tr("Global hotkey set to {}").replacen("{}", &hotkey::display_hotkey(&spec), 1)
                 };
                 self.settings_message = Some(SettingsMessage { text, error: false });
                 if !portal {
@@ -2625,82 +2684,116 @@ impl KestrelApp {
     }
 
     fn suppress_hotkey_key(&mut self, ctx: &Context) {
-        const QUIET_AFTER_RELEASE: Duration = Duration::from_millis(110);
+        const QUIET_AFTER_ACTIVITY: Duration = Duration::from_millis(140);
         let now = Instant::now();
-        let Some(guard) = self.hotkey_guard.clone() else {
+        let Some(guard) = self.hotkey_guard.take() else {
             return;
         };
         if now >= guard.until {
-            self.hotkey_guard = None;
             return;
         }
-        if let Some(released_at) = guard.released_at {
-            if now.duration_since(released_at) >= QUIET_AFTER_RELEASE {
-                self.hotkey_guard = None;
-                return;
-            }
+        if now >= guard.last_activity + QUIET_AFTER_ACTIVITY {
+            return;
         }
         let mut finished = false;
-        let mut guard_activity = false;
-        let mut guard_released = false;
+        let mut activity = false;
+        let mut released = false;
+        let guard_text = guard.text.as_deref();
         ctx.input_mut(|input| {
-            input.events.retain(|event| match event {
-                egui::Event::Key {
-                    key, pressed: true, ..
-                } if *key == guard.key => {
-                    guard_activity = true;
-                    false
+            input.events.retain(|event| {
+                if finished {
+                    return true;
                 }
-                egui::Event::Key {
-                    key,
-                    pressed: false,
-                    ..
-                } if *key == guard.key => {
-                    guard_released = true;
-                    true
-                }
-                egui::Event::Text(text)
-                    if !text.is_empty()
-                        && guard.text.as_deref().is_some_and(|expected| {
-                            if expected == " " {
-                                text.chars().all(|ch| ch == ' ')
+                match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } if *key == guard.key => {
+                        if guard.released && !*repeat {
+                            // The hotkey key was released and pressed again:
+                            // this is a real query keystroke.
+                            finished = true;
+                            true
+                        } else {
+                            activity = true;
+                            false
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: false,
+                        ..
+                    } if *key == guard.key => {
+                        activity = true;
+                        released = true;
+                        true
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if *key != guard.key
+                        && !modifiers.command
+                        && !modifiers.ctrl
+                        && !modifiers.alt =>
+                    {
+                        // The user started a new key press; stop guarding.
+                        finished = true;
+                        true
+                    }
+                    egui::Event::Ime(ime) => {
+                        if let Some(text) = ime_event_text(ime) {
+                            if guard_text_matches(guard_text, text) {
+                                activity = true;
+                                false
+                            } else if !text.trim().is_empty() {
+                                finished = true;
+                                true
                             } else {
-                                text.eq_ignore_ascii_case(expected)
+                                true
                             }
-                        }) =>
-                {
-                    guard_activity = true;
-                    false
+                        } else {
+                            true
+                        }
+                    }
+                    egui::Event::Text(text) => {
+                        if guard_text_matches(guard_text, text) {
+                            activity = true;
+                            false
+                        } else if !text.is_empty() && text.chars().any(|ch| ch != ' ') {
+                            // The user started typing a real query; stop suppressing.
+                            finished = true;
+                            true
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
                 }
-                egui::Event::Text(text) if !text.is_empty() && text.chars().any(|ch| ch != ' ') => {
-                    // The user started typing a real query; stop suppressing.
-                    finished = true;
-                    true
-                }
-                _ => true,
             });
         });
         if finished {
-            self.hotkey_guard = None;
             return;
         }
-        if let Some(guard) = self.hotkey_guard.as_mut() {
-            if guard_activity {
-                guard.released_at = None;
-            } else if guard_released {
-                guard.released_at = Some(now);
-            }
-            let deadline = guard
-                .released_at
-                .map(|released_at| released_at + QUIET_AFTER_RELEASE)
-                .unwrap_or(guard.until)
-                .min(guard.until);
-            if now >= deadline {
-                self.hotkey_guard = None;
-            } else {
-                ctx.request_repaint_after(deadline.saturating_duration_since(now));
-            }
+        let mut guard = guard;
+        if activity {
+            guard.last_activity = now;
         }
+        if released {
+            guard.released = true;
+        }
+        // Keep suppressing repeated hotkey text for as long as repeats keep
+        // arriving, but end the guard quickly once they stop so normal typing
+        // is never blocked for seconds.
+        let deadline = (guard.last_activity + QUIET_AFTER_ACTIVITY).min(guard.until);
+        if now >= deadline {
+            return;
+        }
+        self.hotkey_guard = Some(guard);
+        ctx.request_repaint_after(deadline.saturating_duration_since(now));
     }
 
     fn handle_launcher_keys(&mut self, ctx: &Context) {
@@ -2750,10 +2843,6 @@ impl KestrelApp {
             // their key event before the plain-key checks.
             let quit = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q);
             let settings = input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma);
-            let clipboard = input.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::V,
-            );
             let palette = input.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
             let preview = input.consume_key(egui::Modifiers::COMMAND, egui::Key::P);
             let escape = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
@@ -2769,7 +2858,6 @@ impl KestrelApp {
             KeyActions {
                 quit,
                 settings,
-                clipboard,
                 escape,
                 copy,
                 reveal,
@@ -2785,7 +2873,6 @@ impl KestrelApp {
         });
         if actions.quit
             || actions.settings
-            || actions.clipboard
             || actions.escape
             || actions.copy
             || actions.reveal
@@ -2807,10 +2894,6 @@ impl KestrelApp {
         }
         if actions.settings {
             self.open_settings(ctx, SettingsTab::General);
-            return;
-        }
-        if actions.clipboard {
-            self.open_clipboard_history(ctx);
             return;
         }
         if actions.escape {
@@ -2865,6 +2948,7 @@ impl KestrelApp {
     }
 
     fn handle_settings_keys(&mut self, ctx: &Context) {
+        self.suppress_hotkey_key(ctx);
         if self.hotkey_recording {
             let pressed = ctx.input(|input| {
                 for event in &input.events {
@@ -2921,6 +3005,18 @@ impl KestrelApp {
     // -----------------------------------------------------------------------
 
     fn ui_launcher(&mut self, ctx: &Context, theme: &Theme) {
+        // The search box is the only text input in the launcher. If a click,
+        // window focus change, or IME transition leaves egui without focus on
+        // it, restore focus before widgets process this frame's key events so
+        // the main window never appears to ignore typing.
+        let search_id = Id::new("kestrel_search");
+        if self.action_palette.is_none()
+            && ctx.input(|input| input.viewport().focused == Some(true))
+            && !ctx.memory(|memory| memory.has_focus(search_id))
+        {
+            ctx.memory_mut(|memory| memory.request_focus(search_id));
+            self.input_focus_pending = true;
+        }
         let mut panel_rect = Rect::NOTHING;
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -2966,26 +3062,33 @@ impl KestrelApp {
                             .font(egui::FontId::proportional(25.0))
                             .text_color(theme.text)
                             .hint_text(
-                                RichText::new("Search apps, files and extensions…")
+                                RichText::new(tr("Search apps, files and extensions…"))
                                     .color(theme.faint),
                             )
                             .desired_width(f32::INFINITY)
                             .vertical_align(Align::Center),
                     );
                     let query_changed = self.query != before;
-                    if self.input_focus_pending {
+                    let search_id = Id::new("kestrel_search");
+                    let search_has_focus = ctx.memory(|memory| memory.has_focus(search_id));
+                    let window_focused =
+                        ctx.input(|input| input.viewport().focused == Some(true));
+                    let should_refocus = self.input_focus_pending
+                        || (window_focused && !search_has_focus && self.action_palette.is_none());
+                    if should_refocus {
                         response.request_focus();
-                        let id = Id::new("kestrel_search");
-                        if let Some(mut state) =
-                            egui::widgets::text_edit::TextEditState::load(ctx, id)
-                        {
-                            let end = egui::text::CCursor::new(self.query.chars().count());
-                            state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                            state.store(ctx, id);
+                        if self.input_focus_pending {
+                            if let Some(mut state) =
+                                egui::widgets::text_edit::TextEditState::load(ctx, search_id)
+                            {
+                                let end = egui::text::CCursor::new(self.query.chars().count());
+                                state
+                                    .cursor
+                                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                state.store(ctx, search_id);
+                            }
+                            self.input_focus_pending = false;
                         }
-                        self.input_focus_pending = false;
                     }
                     if query_changed {
                         self.selected = 0;
@@ -3082,7 +3185,7 @@ impl KestrelApp {
                             Id::new("kestrel_open_settings"),
                             Sense::click(),
                         );
-                        let response = response.on_hover_text("Open settings (Ctrl+,)");
+                        let response = response.on_hover_text(tr("Open settings (Ctrl+,)"));
                         let fill = if response.hovered() {
                             theme.hover
                         } else {
@@ -3136,7 +3239,11 @@ impl KestrelApp {
                     let (header_rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
                     {
                         let painter = ui.painter().clone();
-                        let section = if self.section.is_empty() { "Search" } else { self.section.as_str() };
+                        let section = if self.section.is_empty() {
+                            tr("Search")
+                        } else {
+                            self.section.as_str()
+                        };
                         painter.text(
                             Pos2::new(header_rect.left() + 2.0, header_rect.center().y),
                             Align2::LEFT_CENTER,
@@ -3145,9 +3252,9 @@ impl KestrelApp {
                             theme.faint,
                         );
                         let count_label = match self.results.len() {
-                            0 => "No results".to_string(),
-                            1 => "1 result".to_string(),
-                            count => format!("{count} results"),
+                            0 => tr("No results").to_string(),
+                            1 => tr("1 result").to_string(),
+                            count => tr("{} results").replacen("{}", &count.to_string(), 1),
                         };
                         let right = format!("{count_label}  ·  {:.1} ms", self.last_search_ms);
                         painter.text(
@@ -3213,14 +3320,14 @@ impl KestrelApp {
                                 painter.text(
                                     center + Vec2::new(0.0, 12.0),
                                     Align2::CENTER_CENTER,
-                                    "No matches",
+                                    tr("No matches"),
                                     theme::bold(17.0),
                                     theme.text,
                                 );
                                 painter.text(
                                     center + Vec2::new(0.0, 36.0),
                                     Align2::CENTER_CENTER,
-                                    "Try another spelling, or enable web fallbacks in Settings",
+                                    tr("Try another spelling, or enable web fallbacks in Settings"),
                                     egui::FontId::proportional(12.0),
                                     theme.muted,
                                 );
@@ -3373,13 +3480,13 @@ impl KestrelApp {
                         let hints_font = egui::FontId::proportional(11.0);
                         let (full_hints, compact_hints) = if cfg!(target_os = "macos") {
                             (
-                                "↑↓  ·  Enter Open  ·  Option+Enter Reveal  ·  Cmd+Enter Copy  ·  Cmd+K Actions  ·  Cmd+P Preview  ·  Esc Hide",
-                                "↑↓  ·  Enter Open  ·  Cmd+K Actions  ·  Esc Hide",
+                                tr("↑↓  ·  Enter Open  ·  Option+Enter Reveal  ·  Cmd+Enter Copy  ·  Cmd+K Actions  ·  Cmd+P Preview  ·  Esc Hide"),
+                                tr("↑↓  ·  Enter Open  ·  Cmd+K Actions  ·  Esc Hide"),
                             )
                         } else {
                             (
-                                "↑↓  ·  Enter Open  ·  Alt+Enter Reveal  ·  Ctrl+Enter Copy  ·  Ctrl+K Actions  ·  Ctrl+P Preview  ·  Esc Hide",
-                                "↑↓  ·  Enter Open  ·  Ctrl+K Actions  ·  Esc Hide",
+                                tr("↑↓  ·  Enter Open  ·  Alt+Enter Reveal  ·  Ctrl+Enter Copy  ·  Ctrl+K Actions  ·  Ctrl+P Preview  ·  Esc Hide"),
+                                tr("↑↓  ·  Enter Open  ·  Ctrl+K Actions  ·  Esc Hide"),
                             )
                         };
                         let available_hints_width =
@@ -3470,7 +3577,7 @@ impl KestrelApp {
                                 .color(theme.text),
                         );
                         ui.label(
-                            RichText::new("Actions · ↑↓ select · Enter run · Esc close")
+                            RichText::new(tr("Actions · ↑↓ select · Enter run · Esc close"))
                                 .font(egui::FontId::proportional(10.5))
                                 .color(theme.muted),
                         );
@@ -3559,28 +3666,33 @@ impl KestrelApp {
 
     fn footer_status(&self) -> (String, bool) {
         if self.pending_action.is_some() {
-            return ("Extension running".into(), true);
+            return (tr("Extension running").into(), true);
         }
         if !self.config.file_index_enabled {
-            return ("File index off".into(), false);
+            return (tr("File index off").into(), false);
         }
         if self.file_indexing {
             let count = self.file_progress.max(self.files.entries.len());
-            return (format!("Indexing files · {}", format_count(count)), true);
+            return (
+                tr("Indexing files · {}").replacen("{}", &format_count(count), 1),
+                true,
+            );
         }
         if self.files.ready {
             let count = self.files.entries.len();
             let suffix = if self.files.truncated {
-                " · limit reached"
+                tr(" · limit reached")
             } else {
                 ""
             };
             return (
-                format!("{} files indexed{}", format_count(count), suffix),
+                tr("{} files indexed{}")
+                    .replacen("{}", &format_count(count), 1)
+                    .replacen("{}", suffix, 1),
                 false,
             );
         }
-        ("File index not built".into(), false)
+        (tr("File index not built").into(), false)
     }
 
     fn paint_overlays(&self, ctx: &Context, theme: &Theme, panel_rect: Rect) {
@@ -3690,7 +3802,7 @@ impl KestrelApp {
                         painter.text(
                             Pos2::new(brand.right() + 13.0, header_rect.top() + 43.0),
                             Align2::LEFT_CENTER,
-                            "Settings",
+                            tr("Settings"),
                             egui::FontId::proportional(11.5),
                             theme.muted,
                         );
@@ -3710,7 +3822,7 @@ impl KestrelApp {
                     let done = ui.put(
                         done_rect,
                         Button::new(
-                            RichText::new("Done")
+                            RichText::new(tr("Done"))
                                 .font(theme::bold(13.0))
                                 .color(theme.on_accent),
                         )
@@ -3814,7 +3926,7 @@ impl KestrelApp {
                                             .color(theme.faint),
                                         );
                                         ui.label(
-                                            RichText::new("Local-first · no telemetry")
+                                            RichText::new(tr("Local-first · no telemetry"))
                                                 .font(egui::FontId::proportional(10.5))
                                                 .color(theme.faint),
                                         );
@@ -3877,6 +3989,8 @@ impl KestrelApp {
                                                         match tab {
                                                             SettingsTab::General => self
                                                                 .settings_general(ui, ctx, theme),
+                                                            SettingsTab::Aliases => self
+                                                                .settings_aliases(ui, ctx, theme),
                                                             SettingsTab::Appearance => self
                                                                 .settings_appearance(
                                                                     ui, ctx, theme,
@@ -3896,9 +4010,9 @@ impl KestrelApp {
                                                         }
                                                         ui.add_space(14.0);
                                                         ui.label(
-                                                            RichText::new(
+                                                            RichText::new(tr(
                                                                 "Changes are saved automatically.",
-                                                            )
+                                                            ))
                                                             .font(egui::FontId::proportional(10.5))
                                                             .color(theme.faint),
                                                         );
@@ -3934,7 +4048,7 @@ impl KestrelApp {
             settings_hint(
                 ui,
                 theme,
-                if portal_backend {
+                tr(if portal_backend {
                     "Wayland: the shortcut is registered through the desktop's GlobalShortcuts portal. \
                      The desktop may show a confirmation dialog and can let you choose the final \
                      key combination; a desktop-provided activation token restores the minimized \
@@ -3942,7 +4056,7 @@ impl KestrelApp {
                      (restoring a minimized window then depends on the compositor)."
                 } else {
                     "Summon Kestrel from any application. Works on Windows, macOS and X11 desktops."
-                },
+                }),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -3954,7 +4068,11 @@ impl KestrelApp {
                         .font(egui::FontId::monospace(13.0))
                         .margin(Margin::symmetric(10, 4))
                         .vertical_align(Align::Center)
-                        .hint_text("Ctrl+Space"),
+                        .hint_text(if cfg!(target_os = "macos") {
+                            "Option+Space"
+                        } else {
+                            "Ctrl+Space"
+                        }),
                 );
                 let submitted = ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if hotkey_edit.lost_focus()
@@ -3964,7 +4082,7 @@ impl KestrelApp {
                 }
                 if ui
                     .add(
-                        Button::new(RichText::new("Apply").color(theme.on_accent))
+                        Button::new(RichText::new(tr("Apply")).color(theme.on_accent))
                             .fill(theme.accent)
                             .stroke(Stroke::new(1.0_f32, theme.accent_border))
                             .min_size(Vec2::new(84.0, CONTROL_HEIGHT)),
@@ -3974,15 +4092,18 @@ impl KestrelApp {
                     apply_hotkey = true;
                 }
                 if ui
-                    .add(Button::new("Reset to default").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .add(
+                        Button::new(tr("Reset to default"))
+                            .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                    )
                     .clicked()
                 {
                     self.settings_hotkey = Config::default().hotkey;
                 }
                 let record_label = if self.hotkey_recording {
-                    "Recording…"
+                    tr("Recording…")
                 } else {
-                    "Record shortcut"
+                    tr("Record shortcut")
                 };
                 if ui
                     .add(Button::new(record_label).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
@@ -3996,16 +4117,22 @@ impl KestrelApp {
                 settings_hint(
                     ui,
                     theme,
-                    "Press the new key combination now (for example Ctrl+Shift+K). Press Esc to cancel.",
+                    if cfg!(target_os = "macos") {
+                        "Press the new key combination now (for example Cmd+Shift+K). Press Esc to cancel."
+                    } else {
+                        "Press the new key combination now (for example Ctrl+Shift+K). Press Esc to cancel."
+                    },
                 );
             }
             settings_hint(
                 ui,
                 theme,
-                &format!(
-                    "Example syntax: Ctrl+Space · Alt+Space · Super+K · Ctrl+Shift+P (currently {})",
-                    hotkey::display_hotkey(&self.config.hotkey)
-                ),
+                &if cfg!(target_os = "macos") {
+                    tr("Example syntax: Cmd+Space · Option+Space · Cmd+Shift+P (currently {})")
+                } else {
+                    tr("Example syntax: Ctrl+Space · Alt+Space · Super+K · Ctrl+Shift+P (currently {})")
+                }
+                .replacen("{}", &hotkey::display_hotkey(&self.config.hotkey), 1),
             );
         });
         if apply_hotkey {
@@ -4057,7 +4184,7 @@ impl KestrelApp {
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Terminal")
+                RichText::new(tr("Terminal"))
                     .font(theme::bold(11.0))
                     .color(theme.muted),
             );
@@ -4068,12 +4195,12 @@ impl KestrelApp {
                     .font(egui::FontId::monospace(13.0))
                     .margin(Margin::symmetric(10, 4))
                     .vertical_align(Align::Center)
-                    .hint_text("Auto-detect ($TERMINAL, gnome-terminal…)"),
+                    .hint_text(tr("Auto-detect ($TERMINAL, gnome-terminal…)")),
             );
             terminal_changed |= response.changed();
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Shell")
+                RichText::new(tr("Shell"))
                     .font(theme::bold(11.0))
                     .color(theme.muted),
             );
@@ -4084,7 +4211,7 @@ impl KestrelApp {
                     .font(egui::FontId::monospace(13.0))
                     .margin(Margin::symmetric(10, 4))
                     .vertical_align(Align::Center)
-                    .hint_text("Auto-detect ($SHELL, fallback sh)"),
+                    .hint_text(tr("Auto-detect ($SHELL, fallback sh)")),
             );
             terminal_changed |= response.changed();
             settings_hint(
@@ -4097,149 +4224,49 @@ impl KestrelApp {
             self.mark_config_dirty();
         }
 
-        let mut shortcuts_changed = false;
-        let mut add_alias = false;
-        let mut remove_alias: Option<usize> = None;
-        let mut remove_favorite: Option<usize> = None;
+        let mut changed = false;
         settings_card(ui, theme, |ui| {
-            settings_heading(ui, theme, "Aliases & favorites");
-            settings_hint(
-                ui,
-                theme,
-                "Aliases appear when you type their keyword (for example `docs` or `gh q {query}`); `{query}` is replaced with the text after the keyword. Pin any result to favorites with Ctrl+K in the launcher.",
-            );
-            ui.add_space(6.0);
-            for (index, alias) in self.config.aliases.iter_mut().enumerate() {
-                let kind = AliasActionKind::of(&alias.action);
-                let target = AliasActionKind::target_text(&alias.action);
-                let mut new_kind = kind;
-                let mut new_target = target.clone();
-                Frame::NONE
-                    .fill(theme.surface_alt)
-                    .stroke(Stroke::new(1.0_f32, theme.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(10))
-                    .outer_margin(Margin::symmetric(0, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.add_sized(
-                                [150.0, CONTROL_HEIGHT],
-                                TextEdit::singleline(&mut alias.name)
-                                    .id(Id::new(("alias_name", index)))
-                                    .margin(Margin::symmetric(10, 4))
-                                    .vertical_align(Align::Center)
-                                    .hint_text("Name"),
-                            );
-                            ui.add_sized(
-                                [90.0, CONTROL_HEIGHT],
-                                TextEdit::singleline(&mut alias.keyword)
-                                    .id(Id::new(("alias_keyword", index)))
-                                    .margin(Margin::symmetric(10, 4))
-                                    .vertical_align(Align::Center)
-                                    .hint_text("keyword"),
-                            );
-                            egui::ComboBox::from_id_salt(("alias_kind", index))
-                                .selected_text(kind.label())
-                                .width(110.0)
-                                .show_ui(ui, |ui| {
-                                    for option in AliasActionKind::ALL {
-                                        ui.selectable_value(&mut new_kind, option, option.label());
-                                    }
-                                });
-                            if ui
-                                .add(Button::new("Remove").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
-                                .clicked()
-                            {
-                                remove_alias = Some(index);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let target_width = ui.available_width();
-                            ui.add_sized(
-                                [target_width, CONTROL_HEIGHT],
-                                TextEdit::singleline(&mut new_target)
-                                    .id(Id::new(("alias_target", index)))
-                                    .margin(Margin::symmetric(10, 4))
-                                    .vertical_align(Align::Center)
-                                    .hint_text(
-                                        "Target: path, URL, app name, text, command or extension:command",
-                                    ),
-                            );
-                        });
-                        if new_kind != kind || new_target != target {
-                            alias.action = new_kind.build(&new_target);
-                            shortcuts_changed = true;
-                        }
-                    });
-            }
-            if ui
-                .add(Button::new("Add alias").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
-                .clicked()
-            {
-                add_alias = true;
-            }
-            if !self.config.favorites.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Favorites")
-                        .font(theme::bold(11.0))
-                        .color(theme.faint),
-                );
-                for (index, favorite) in self.config.favorites.iter().enumerate() {
-                    ui.horizontal(|ui| {
+            settings_heading(ui, theme, "Language");
+            settings_row_frame(ui, theme, |ui| {
+                ui.horizontal(|ui| {
+                    let text_width = (ui.available_width() - 150.0).max(120.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(text_width);
                         ui.label(
-                            RichText::new(truncate_chars(&favorite.title, 32))
-                                .font(egui::FontId::proportional(12.5))
+                            RichText::new(crate::i18n::tr("Language"))
+                                .font(theme::bold(13.0))
                                 .color(theme.text),
                         );
+                        ui.add_space(2.0);
                         ui.label(
-                            RichText::new(truncate_chars(
-                                &AliasActionKind::target_text(&favorite.action),
-                                42,
+                            RichText::new(crate::i18n::tr(
+                                "Interface language. Most UI text updates immediately in Settings.",
                             ))
-                            .font(egui::FontId::proportional(11.0))
+                            .font(egui::FontId::proportional(11.5))
                             .color(theme.muted),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(Button::new("Remove").min_size(Vec2::new(0.0, 26.0)))
-                                .clicked()
-                            {
-                                remove_favorite = Some(index);
-                            }
-                        });
                     });
-                }
-            }
-        });
-        if let Some(index) = remove_alias {
-            if index < self.config.aliases.len() {
-                self.config.aliases.remove(index);
-                shortcuts_changed = true;
-            }
-        }
-        if let Some(index) = remove_favorite {
-            if index < self.config.favorites.len() {
-                self.config.favorites.remove(index);
-                shortcuts_changed = true;
-            }
-        }
-        if add_alias {
-            self.config.aliases.push(Alias {
-                name: "New alias".into(),
-                keyword: "alias".into(),
-                action: ShortcutAction::Path { path: "~/".into() },
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let current = crate::i18n::Language::from_config(&self.config.language);
+                        egui::ComboBox::from_id_salt("kestrel_language")
+                            .selected_text(current.display_name())
+                            .show_ui(ui, |ui| {
+                                for language in crate::i18n::Language::all() {
+                                    let response = ui.selectable_label(
+                                        current == language,
+                                        language.display_name(),
+                                    );
+                                    if response.clicked() && current != language {
+                                        self.config.language = language.code().to_string();
+                                        crate::i18n::set_language(language);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                });
             });
-            shortcuts_changed = true;
-        }
-        if shortcuts_changed {
-            self.mark_config_dirty();
-            self.update_results(ctx);
-        }
-
-        let mut changed = false;
+        });
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Window");
             changed |= settings_toggle_row(
@@ -4266,17 +4293,30 @@ impl KestrelApp {
             changed |= settings_toggle_row(
                 ui,
                 theme,
-                "Web fallbacks",
-                "Offer web searches when nothing local matches.",
-                &mut self.config.show_web_fallbacks,
-            );
-            changed |= settings_toggle_row(
-                ui,
-                theme,
                 "Usage ranking",
                 "Learn from usage and rank frequently used results higher.",
                 &mut self.config.usage_ranking,
             );
+            settings_hint(
+                ui,
+                theme,
+                "Web searches such as Google are ordinary URL aliases. Edit or add them on the Aliases page.",
+            );
+            let ime_before = self.config.disable_search_ime;
+            let ime_changed = settings_toggle_row(
+                ui,
+                theme,
+                "Disable input method in search",
+                "Send keystrokes directly to the search box without activating the system IME; pinyin matching still finds Chinese apps and files. Restart Kestrel to apply.",
+                &mut self.config.disable_search_ime,
+            );
+            if ime_changed && self.config.disable_search_ime != ime_before {
+                self.settings_message = Some(SettingsMessage {
+                    text: tr("Restart Kestrel to apply the input method setting").into(),
+                    error: false,
+                });
+            }
+            changed |= ime_changed;
             changed |= settings_slider_row(ui, theme, "Maximum results", None, |ui| {
                 styled_slider(
                     ui,
@@ -4293,7 +4333,7 @@ impl KestrelApp {
 
         let apps_count = self.apps.len();
         let apps_stat = if self.apps_scanning {
-            "Scanning…".to_string()
+            tr("Scanning…").to_string()
         } else {
             format_count(apps_count)
         };
@@ -4317,13 +4357,13 @@ impl KestrelApp {
             });
             ui.add_space(8.0);
             let file_status = if !self.config.file_index_enabled {
-                "File index disabled".to_string()
+                tr("File index disabled").to_string()
             } else if files_indexing {
-                "File index is rebuilding in the background".to_string()
+                tr("File index is rebuilding in the background").to_string()
             } else if files_ready {
-                format!("File index ready · {} entries", format_count(files_count))
+                tr("File index ready · {} entries").replacen("{}", &format_count(files_count), 1)
             } else {
-                "File index has not been built yet".to_string()
+                tr("File index has not been built yet").to_string()
             };
             ui.label(
                 RichText::new(file_status)
@@ -4338,7 +4378,7 @@ impl KestrelApp {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if ui
                     .add(
-                        Button::new("Refresh applications")
+                        Button::new(tr("Refresh applications"))
                             .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                     )
                     .clicked()
@@ -4346,7 +4386,10 @@ impl KestrelApp {
                     refresh_apps = true;
                 }
                 if ui
-                    .add(Button::new("Reload extensions").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .add(
+                        Button::new(tr("Reload extensions"))
+                            .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                    )
                     .clicked()
                 {
                     reload_extensions = true;
@@ -4365,9 +4408,246 @@ impl KestrelApp {
             self.icon_cache.clear();
             self.icon_failed.clear();
             self.settings_message = Some(SettingsMessage {
-                text: format!("Reloaded {} extensions", self.extensions.extensions.len()),
+                text: tr("Reloaded {} extensions").replacen(
+                    "{}",
+                    &self.extensions.extensions.len().to_string(),
+                    1,
+                ),
                 error: false,
             });
+        }
+    }
+
+    fn settings_aliases(&mut self, ui: &mut Ui, ctx: &Context, theme: &Theme) {
+        let mut changed = false;
+        let mut remove_alias: Option<usize> = None;
+        let mut add_alias = false;
+        let mut add_example: Option<Alias> = None;
+        let examples = crate::config::default_aliases();
+        let reserved = alias_reserved_keywords(&self.config);
+        let keyword_counts = alias_keyword_counts(&self.config.aliases);
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Keyword aliases");
+            settings_hint(
+                ui,
+                theme,
+                "Type a keyword and optional arguments in the launcher (for example `g rust`, `docs` or `gh repo {query}`). Aliases can open URLs (with `{query}` percent-encoded), open paths or apps, copy text, run a shell command or launcher, or invoke an extension command.",
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(tr("Examples"))
+                    .font(theme::bold(11.0))
+                    .color(theme.faint),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                for example in &examples {
+                    let exists = self
+                        .config
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.keyword.eq_ignore_ascii_case(&example.keyword));
+                    let label = if exists {
+                        format!("{} ✓", example.name)
+                    } else {
+                        tr("Add {}").replacen("{}", &example.name, 1)
+                    };
+                    let response =
+                        ui.add_enabled(!exists, Button::new(label).min_size(Vec2::new(0.0, 28.0)));
+                    if response.clicked() {
+                        add_example = Some(example.clone());
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            for (index, alias) in self.config.aliases.iter_mut().enumerate() {
+                let name_before = alias.name.clone();
+                let keyword_before = alias.keyword.clone();
+                let kind = AliasActionKind::of(&alias.action);
+                let target = AliasActionKind::target_text(&alias.action);
+                let mut new_kind = kind;
+                let mut new_target = target.clone();
+                let issue = alias_issue(alias, &keyword_counts, &reserved);
+                Frame::NONE
+                    .fill(theme.surface_alt)
+                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .outer_margin(Margin::symmetric(0, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_sized(
+                                [150.0, CONTROL_HEIGHT],
+                                TextEdit::singleline(&mut alias.name)
+                                    .id(Id::new(("alias_name", index)))
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
+                                    .hint_text(tr("Name")),
+                            );
+                            ui.add_sized(
+                                [100.0, CONTROL_HEIGHT],
+                                TextEdit::singleline(&mut alias.keyword)
+                                    .id(Id::new(("alias_keyword", index)))
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
+                                    .hint_text(tr("keyword")),
+                            );
+                            egui::ComboBox::from_id_salt(("alias_kind", index))
+                                .selected_text(kind.label())
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    for option in AliasActionKind::ALL {
+                                        ui.selectable_value(&mut new_kind, option, option.label());
+                                    }
+                                });
+                            if ui
+                                .add(
+                                    Button::new(tr("Remove"))
+                                        .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                                )
+                                .clicked()
+                            {
+                                remove_alias = Some(index);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let target_width = ui.available_width();
+                            ui.add_sized(
+                                [target_width, CONTROL_HEIGHT],
+                                TextEdit::singleline(&mut new_target)
+                                    .id(Id::new(("alias_target", index)))
+                                    .margin(Margin::symmetric(10, 4))
+                                    .vertical_align(Align::Center)
+                                    .hint_text(kind.target_hint()),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        if let Some(issue) = issue {
+                            ui.label(
+                                RichText::new(issue)
+                                    .font(egui::FontId::proportional(11.0))
+                                    .color(theme.warning),
+                            );
+                        } else if !alias.keyword.trim().is_empty() && !alias.action.is_blank() {
+                            ui.label(
+                                RichText::new(alias_preview(alias))
+                                    .font(egui::FontId::proportional(11.0))
+                                    .color(theme.muted),
+                            );
+                        }
+                        if new_kind != kind || new_target != target {
+                            alias.action = new_kind.build(&new_target);
+                            changed = true;
+                        }
+                    });
+                if alias.name != name_before || alias.keyword != keyword_before {
+                    changed = true;
+                }
+            }
+            if ui
+                .add(Button::new(tr("Add alias")).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                .clicked()
+            {
+                add_alias = true;
+            }
+        });
+        if let Some(index) = remove_alias {
+            if index < self.config.aliases.len() {
+                self.config.aliases.remove(index);
+                changed = true;
+            }
+        }
+        if let Some(example) = add_example {
+            if !self
+                .config
+                .aliases
+                .iter()
+                .any(|alias| alias.keyword.eq_ignore_ascii_case(&example.keyword))
+            {
+                self.config.aliases.push(example);
+                changed = true;
+            }
+        }
+        if add_alias {
+            let keyword = next_alias_keyword(&self.config.aliases);
+            self.config.aliases.push(Alias {
+                name: tr("New alias").into(),
+                keyword,
+                action: ShortcutAction::Path { path: "~/".into() },
+            });
+            changed = true;
+        }
+        if changed {
+            self.mark_config_dirty();
+            self.update_results(ctx);
+        }
+
+        let mut favorites_changed = false;
+        let mut remove_favorite: Option<usize> = None;
+        settings_card(ui, theme, |ui| {
+            settings_heading(ui, theme, "Favorites");
+            settings_hint(
+                ui,
+                theme,
+                "Pin any result from the launcher's action menu. Favorites appear first when the query is empty.",
+            );
+            ui.add_space(4.0);
+            if self.config.favorites.is_empty() {
+                settings_hint(ui, theme, "No favorites yet");
+            } else {
+                for (index, favorite) in self.config.favorites.iter().enumerate() {
+                    Frame::NONE
+                        .fill(theme.surface_alt)
+                        .stroke(Stroke::new(1.0_f32, theme.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .outer_margin(Margin::symmetric(0, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(truncate_chars(&favorite.title, 40))
+                                            .font(theme::bold(12.5))
+                                            .color(theme.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(truncate_chars(
+                                            &AliasActionKind::target_text(&favorite.action),
+                                            64,
+                                        ))
+                                        .font(egui::FontId::proportional(11.0))
+                                        .color(theme.muted),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(tr("Remove"))
+                                                .min_size(Vec2::new(0.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove_favorite = Some(index);
+                                    }
+                                });
+                            });
+                        });
+                }
+            }
+        });
+        if let Some(index) = remove_favorite {
+            if index < self.config.favorites.len() {
+                self.config.favorites.remove(index);
+                favorites_changed = true;
+            }
+        }
+        if favorites_changed {
+            self.mark_config_dirty();
+            self.update_results(ctx);
         }
     }
 
@@ -4473,7 +4753,7 @@ impl KestrelApp {
             painter.text(
                 Pos2::new(icon_rect.right() + 16.0, rect.center().y + 12.0),
                 Align2::LEFT_CENTER,
-                "Fast, local and keyboard-first",
+                tr("Fast, local and keyboard-first"),
                 egui::FontId::proportional(12.0),
                 theme.muted,
             );
@@ -4549,7 +4829,7 @@ impl KestrelApp {
             ui.add_space(6.0);
             if ui
                 .add(
-                    Button::new(RichText::new("Apply & refresh apps").color(theme.on_accent))
+                    Button::new(RichText::new(tr("Apply & refresh apps")).color(theme.on_accent))
                         .fill(theme.accent)
                         .stroke(Stroke::new(1.0_f32, theme.accent_border))
                         .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
@@ -4580,7 +4860,7 @@ impl KestrelApp {
             ui.add_space(6.0);
             if ui
                 .add(
-                    Button::new(RichText::new("Apply & reindex").color(theme.on_accent))
+                    Button::new(RichText::new(tr("Apply & reindex")).color(theme.on_accent))
                         .fill(theme.accent)
                         .stroke(Stroke::new(1.0_f32, theme.accent_border))
                         .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
@@ -4632,26 +4912,29 @@ impl KestrelApp {
         }
 
         let status = if !self.config.file_index_enabled {
-            "The file index is disabled. Enable it and apply to rebuild.".to_string()
+            tr("The file index is disabled. Enable it and apply to rebuild.").to_string()
         } else if self.file_indexing {
-            format!(
-                "Indexing… {} entries discovered so far",
-                format_count(self.file_progress.max(self.files.entries.len()))
+            tr("Indexing… {} entries discovered so far").replacen(
+                "{}",
+                &format_count(self.file_progress.max(self.files.entries.len())),
+                1,
             )
         } else if let Some(error) = &self.file_error {
-            format!("Indexer error: {error}")
+            tr("Indexer error: {error}").replacen("{error}", error, 1)
         } else if self.files.ready {
-            format!(
-                "{} entries indexed{}",
-                format_count(self.files.entries.len()),
-                if self.files.truncated {
-                    " (entry limit reached)"
-                } else {
-                    ""
-                }
-            )
+            tr("{} entries indexed{}")
+                .replacen("{}", &format_count(self.files.entries.len()), 1)
+                .replacen(
+                    "{}",
+                    if self.files.truncated {
+                        tr(" (entry limit reached)")
+                    } else {
+                        ""
+                    },
+                    1,
+                )
         } else {
-            "No index yet".to_string()
+            tr("No index yet").to_string()
         };
         let mut reindex = false;
         settings_card(ui, theme, |ui| {
@@ -4665,7 +4948,7 @@ impl KestrelApp {
             if ui
                 .add_enabled(
                     !self.file_indexing,
-                    Button::new("Rebuild now").min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                    Button::new(tr("Rebuild now")).min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                 )
                 .clicked()
             {
@@ -4721,13 +5004,21 @@ impl KestrelApp {
                     )
                 },
             );
-            changed |= settings_toggle_row(
-                ui,
-                theme,
-                "Auto-paste after copy",
-                "After Enter copies a result or clipboard item, send the platform paste shortcut to the previously focused app. macOS may request Accessibility permission; Linux needs xdotool or ydotool.",
-                &mut self.config.auto_paste,
-            );
+            if clipboard::auto_paste_supported() {
+                changed |= settings_toggle_row(
+                    ui,
+                    theme,
+                    "Auto-paste after copy",
+                    "After Enter copies a result or clipboard item, send the platform paste shortcut to the previously focused app. macOS may request Accessibility permission; on Linux this uses X11 XTest in X11 sessions and never opens a desktop remote-control session.",
+                    &mut self.config.auto_paste,
+                );
+            } else {
+                settings_hint(
+                    ui,
+                    theme,
+                    "Auto-paste is unavailable on Wayland and Kestrel does not open a desktop remote-control session. Copying puts the item on the clipboard; press Ctrl+V in the target app.",
+                );
+            }
             settings_hint(
                 ui,
                 theme,
@@ -4736,19 +5027,18 @@ impl KestrelApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "{} clips stored · enter `{}` or press {} in the launcher",
-                        self.clipboard.items.len(),
-                        self.config.clipboard_keyword,
-                        clipboard_shortcut_label()
-                    ))
+                    RichText::new(
+                        tr("{} clips stored · enter `{}` in the launcher")
+                            .replacen("{}", &self.clipboard.items.len().to_string(), 1)
+                            .replacen("{}", &self.config.clipboard_keyword, 1),
+                    )
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            Button::new("Clear clipboard history")
+                            Button::new(tr("Clear clipboard history"))
                                 .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                         )
                         .clicked()
@@ -4803,7 +5093,7 @@ impl KestrelApp {
                                     .id(Id::new(("snippet_name", index)))
                                     .margin(Margin::symmetric(10, 4))
                                     .vertical_align(Align::Center)
-                                    .hint_text("Name"),
+                                    .hint_text(tr("Name")),
                             );
                             ui.add_sized(
                                 [130.0, CONTROL_HEIGHT],
@@ -4811,10 +5101,13 @@ impl KestrelApp {
                                     .id(Id::new(("snippet_keyword", index)))
                                     .margin(Margin::symmetric(10, 4))
                                     .vertical_align(Align::Center)
-                                    .hint_text("Keyword"),
+                                    .hint_text(tr("Keyword")),
                             );
                             if ui
-                                .add(Button::new("Remove").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                                .add(
+                                    Button::new(tr("Remove"))
+                                        .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                                )
                                 .clicked()
                             {
                                 remove_snippet = Some(index);
@@ -4826,13 +5119,13 @@ impl KestrelApp {
                                     .id(Id::new(("snippet_content", index)))
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text("Content to copy"),
+                                    .hint_text(tr("Content to copy")),
                             )
                             .changed();
                     });
             }
             if ui
-                .add(Button::new("Add snippet").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                .add(Button::new(tr("Add snippet")).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
                 .clicked()
             {
                 add_snippet = true;
@@ -4846,7 +5139,7 @@ impl KestrelApp {
         }
         if add_snippet {
             self.config.snippets.push(crate::config::Snippet {
-                name: "New snippet".into(),
+                name: tr("New snippet").into(),
                 keyword: String::new(),
                 content: String::new(),
             });
@@ -4889,7 +5182,7 @@ impl KestrelApp {
                     let label = if installed {
                         format!("{} ✓", preset.name)
                     } else {
-                        format!("Add {}", preset.name)
+                        tr("Add {}").replacen("{}", preset.name, 1)
                     };
                     let response = ui
                         .add_enabled(
@@ -4897,12 +5190,13 @@ impl KestrelApp {
                             Button::new(label).min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                         )
                         .on_hover_text(if app_missing {
-                            format!(
-                                "{} was not detected among installed applications",
-                                preset.name
+                            tr("{} was not detected among installed applications").replacen(
+                                "{}",
+                                preset.name,
+                                1,
                             )
                         } else if installed {
-                            format!("{} is already installed", preset.name)
+                            tr("{} is already installed").replacen("{}", preset.name, 1)
                         } else {
                             preset.description.to_string()
                         });
@@ -4930,13 +5224,13 @@ impl KestrelApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if ui
-                    .add(Button::new("Copy AI prompt").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .add(Button::new(tr("Copy AI prompt")).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
                     .clicked()
                 {
                     copy_prompt = true;
                 }
                 if ui
-                    .add(Button::new("Clear").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .add(Button::new(tr("Clear")).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
                     .clicked()
                 {
                     clear_json = true;
@@ -4954,13 +5248,13 @@ impl KestrelApp {
                             .desired_rows(8)
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(10, 8))
-                            .hint_text("Paste extension.json here"),
+                            .hint_text(tr("Paste extension.json here")),
                     );
                 });
             ui.add_space(8.0);
             if ui
                 .add(
-                    Button::new(RichText::new("Validate & install").color(theme.on_accent))
+                    Button::new(RichText::new(tr("Validate & install")).color(theme.on_accent))
                         .fill(theme.accent)
                         .stroke(Stroke::new(1.0_f32, theme.accent_border))
                         .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
@@ -4992,7 +5286,11 @@ impl KestrelApp {
                     );
                 }
                 if errors.len() > 6 {
-                    settings_hint(ui, theme, &format!("…and {} more", errors.len() - 6));
+                    settings_hint(
+                        ui,
+                        theme,
+                        &tr("…and {} more").replacen("{}", &(errors.len() - 6).to_string(), 1),
+                    );
                 }
             });
         }
@@ -5009,10 +5307,8 @@ impl KestrelApp {
                 settings_hint(
                     ui,
                     theme,
-                    &format!(
-                        "Add a preset above, or paste an extension.json generated by AI. Extensions live in {}",
-                        paths::extensions_dir().display()
-                    ),
+                    &tr("Add a preset above, or paste an extension.json generated by AI. Extensions live in {}")
+                        .replacen("{}", &paths::extensions_dir().display().to_string(), 1),
                 );
             });
         }
@@ -5028,12 +5324,12 @@ impl KestrelApp {
                 .map(|command| {
                     let keywords = extension.command_keywords(command);
                     let keyword_text = if keywords.is_empty() {
-                        "no keyword".to_string()
+                        tr("no keyword").to_string()
                     } else {
                         keywords.join(" / ")
                     };
                     let kind = if let Some(handler) = &command.handler {
-                        format!("JavaScript: {handler}")
+                        tr("JavaScript: {}").replacen("{}", handler, 1)
                     } else {
                         let labels: Vec<&str> = command
                             .actions
@@ -5041,7 +5337,7 @@ impl KestrelApp {
                             .map(|action| action.kind_label())
                             .collect();
                         if labels.is_empty() {
-                            "no actions".to_string()
+                            tr("no actions").to_string()
                         } else {
                             labels.join(" → ")
                         }
@@ -5050,7 +5346,7 @@ impl KestrelApp {
                 })
                 .collect();
             let permission_text = if extension.permissions.is_empty() {
-                "none".to_string()
+                tr("none").to_string()
             } else {
                 extension.permissions.join(", ")
             };
@@ -5075,7 +5371,7 @@ impl KestrelApp {
                                 .color(theme.faint),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.checkbox(&mut enabled_local, "Enabled").changed() {
+                            if ui.checkbox(&mut enabled_local, tr("Enabled")).changed() {
                                 toggle = Some((extension_id.clone(), enabled_local));
                             }
                         });
@@ -5105,7 +5401,7 @@ impl KestrelApp {
                     }
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(format!("Permissions: {permission_text}"))
+                        RichText::new(tr("Permissions: {}").replacen("{}", &permission_text, 1))
                             .font(egui::FontId::proportional(11.5))
                             .color(theme.muted),
                     );
@@ -5113,22 +5409,26 @@ impl KestrelApp {
                         ui.add_space(4.0);
                         for warning in warnings.iter().take(4) {
                             ui.label(
-                                RichText::new(format!("note: {}", truncate_chars(warning, 160)))
-                                    .font(egui::FontId::proportional(11.0))
-                                    .color(theme.warning),
+                                RichText::new(tr("note: {}").replacen(
+                                    "{}",
+                                    &truncate_chars(warning, 160),
+                                    1,
+                                ))
+                                .font(egui::FontId::proportional(11.0))
+                                .color(theme.warning),
                             );
                         }
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
-                        if ui.small_button("Open folder").clicked() {
+                        if ui.small_button(tr("Open folder")).clicked() {
                             reveal = Some(extension_dir.clone());
                         }
                         if confirming {
                             if ui
                                 .add(
-                                    Button::new("Confirm removal")
+                                    Button::new(tr("Confirm removal"))
                                         .fill(Color32::from_rgba_unmultiplied(0xD9, 0x4A, 0x4A, 30))
                                         .stroke(Stroke::new(1.0_f32, theme.danger)),
                                 )
@@ -5137,10 +5437,10 @@ impl KestrelApp {
                                 remove = Some(extension_id.clone());
                                 next_confirm = None;
                             }
-                            if ui.small_button("Cancel").clicked() {
+                            if ui.small_button(tr("Cancel")).clicked() {
                                 next_confirm = None;
                             }
-                        } else if ui.small_button("Remove").clicked() {
+                        } else if ui.small_button(tr("Remove")).clicked() {
                             next_confirm = Some(extension_id.clone());
                         }
                     });
@@ -5150,9 +5450,14 @@ impl KestrelApp {
         if let Some((id, enabled)) = toggle {
             let _ = self.extensions.set_enabled(&id, enabled);
             self.settings_message = Some(SettingsMessage {
-                text: format!(
-                    "Extension {id} {}",
-                    if enabled { "enabled" } else { "disabled" }
+                text: tr("Extension {id} {}").replacen("{id}", &id, 1).replacen(
+                    "{}",
+                    if enabled {
+                        tr("enabled")
+                    } else {
+                        tr("disabled")
+                    },
+                    1,
                 ),
                 error: false,
             });
@@ -5171,7 +5476,7 @@ impl KestrelApp {
                     self.icon_cache.clear();
                     self.icon_failed.clear();
                     self.settings_message = Some(SettingsMessage {
-                        text: format!("Removed extension {id}"),
+                        text: tr("Removed extension {}").replacen("{}", &id, 1),
                         error: false,
                     });
                 }
@@ -5215,14 +5520,14 @@ impl KestrelApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if ui
-                    .add(Button::new("Clear log").min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
+                    .add(Button::new(tr("Clear log")).min_size(Vec2::new(0.0, CONTROL_HEIGHT)))
                     .clicked()
                 {
                     clear_logs = true;
                 }
                 if ui
                     .add(
-                        Button::new("Open extensions folder")
+                        Button::new(tr("Open extensions folder"))
                             .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                     )
                     .clicked()
@@ -5256,49 +5561,66 @@ impl KestrelApp {
                     .color(theme.text),
             );
             ui.label(
-                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                RichText::new(format!("{} {}", tr("Version"), env!("CARGO_PKG_VERSION")))
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("A fast, local-first launcher for Linux, Windows and macOS. Search applications and files, calculate inline, keep clipboard history, and extend everything with extensions.")
+                RichText::new(tr("A fast, local-first launcher for Linux, Windows and macOS. Search applications and files, calculate inline, keep clipboard history, and extend everything with extensions."))
                     .font(egui::FontId::proportional(13.0))
                     .color(theme.text),
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Built with Rust, egui/eframe (OpenGL), global-hotkey, arboard, and an embedded JavaScript extension runtime. No telemetry, no account, no network calls except the web searches you explicitly trigger.")
+                RichText::new(tr("Built with Rust, egui/eframe (OpenGL), global-hotkey, arboard, and an embedded JavaScript extension runtime. No telemetry, no account, no network calls except the web searches you explicitly trigger."))
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
             );
         });
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Shortcuts");
-            let rows = if cfg!(target_os = "macos") {
-                [
-                    ("⌥Space", "Toggle the launcher (show, raise, or hide)"),
-                    ("↵", "Open the selected result"),
-                    ("⌥↵", "Reveal the selected file"),
-                    ("⌘↵ / ⌘C", "Copy the selected result"),
-                    ("⌘⇧V", "Open clipboard history"),
-                    ("Tab", "Accept inline completion (press again to cycle)"),
-                    ("⌘,", "Open settings"),
-                    ("Esc", "Minimize the launcher and keep its Dock icon"),
-                ]
-            } else {
-                [
+            let main_hotkey = display_shortcut(&self.config.hotkey);
+            let rows: Vec<(String, &'static str)> = if cfg!(target_os = "macos") {
+                vec![
                     (
-                        "Alt+Space",
+                        main_hotkey,
                         "Toggle the launcher (show, raise, or hide; configurable)",
                     ),
-                    ("Enter", "Open the selected result"),
-                    ("Alt+Enter", "Reveal the selected file"),
-                    ("Ctrl+Enter / Ctrl+C", "Copy the selected result"),
-                    ("Ctrl+Shift+V", "Open clipboard history"),
-                    ("Tab", "Accept inline completion (press again to cycle)"),
-                    ("Ctrl+,", "Open settings"),
-                    ("Esc", "Minimize the launcher and keep its taskbar icon"),
+                    ("↵".into(), "Open the selected result"),
+                    ("⌥↵".into(), "Reveal the selected file"),
+                    ("⌘↵ / ⌘C".into(), "Copy the selected result"),
+                    ("⌘K".into(), "Open the actions menu"),
+                    ("⌘P".into(), "Toggle the quick preview"),
+                    (
+                        "Tab".into(),
+                        "Accept inline completion (press again to cycle)",
+                    ),
+                    ("⌘,".into(), "Open settings"),
+                    ("Esc".into(), "Minimize the launcher and keep its Dock icon"),
+                    ("⌘Q".into(), "Quit Kestrel"),
+                ]
+            } else {
+                vec![
+                    (
+                        main_hotkey,
+                        "Toggle the launcher (show, raise, or hide; configurable)",
+                    ),
+                    ("Enter".into(), "Open the selected result"),
+                    ("Alt+Enter".into(), "Reveal the selected file"),
+                    ("Ctrl+Enter / Ctrl+C".into(), "Copy the selected result"),
+                    ("Ctrl+K".into(), "Open the actions menu"),
+                    ("Ctrl+P".into(), "Toggle the quick preview"),
+                    (
+                        "Tab".into(),
+                        "Accept inline completion (press again to cycle)",
+                    ),
+                    ("Ctrl+,".into(), "Open settings"),
+                    (
+                        "Esc".into(),
+                        "Minimize the launcher and keep its taskbar icon",
+                    ),
+                    ("Ctrl+Q".into(), "Quit Kestrel"),
                 ]
             };
             for (keys, action) in rows {
@@ -5310,7 +5632,7 @@ impl KestrelApp {
                     );
                     ui.add_space(14.0);
                     ui.label(
-                        RichText::new(action)
+                        RichText::new(tr(action))
                             .font(egui::FontId::proportional(12.0))
                             .color(theme.muted),
                     );
@@ -5320,13 +5642,13 @@ impl KestrelApp {
             settings_hint(
                 ui,
                 theme,
-                "Type `>` to open a terminal (or `> command` to run a command there), `open`/`find` for files, `settings`, or any extension command keyword. Web prefixes such as `g`, `w`, `ddg` open a search.",
+                "Type `>` to open a terminal (or `> command` to run a command there), `open`/`find` or `f` for files, `fm` for media files, `a` for applications, `settings`, or any extension command keyword. Default aliases such as `g`, `ds` and `docs` open searches, AI sites or folders; edit them on the Aliases page.",
             );
         });
         settings_card(ui, theme, |ui| {
             settings_heading(ui, theme, "Independence and attribution");
             ui.label(
-                RichText::new("Kestrel is an independent, clean-room implementation. It is not affiliated with, endorsed by, or derived from the source code or visual assets of other launcher applications. Installed extensions remain the work of their respective authors.")
+                RichText::new(tr("Kestrel is an independent, clean-room implementation. It is not affiliated with, endorsed by, or derived from the source code or visual assets of other launcher applications. Installed extensions remain the work of their respective authors."))
                     .font(egui::FontId::proportional(12.0))
                     .color(theme.muted),
             );
@@ -5395,6 +5717,7 @@ impl KestrelApp {
 
 impl eframe::App for KestrelApp {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        crate::i18n::set_language(crate::i18n::Language::from_config(&self.config.language));
         let quit = self.wake.take_quit();
         if quit {
             self.save_all();
@@ -5447,9 +5770,36 @@ impl eframe::App for KestrelApp {
             }
         }
         let show_requested = self.wake.take_show();
-        let toggle_requested = self.wake.take_toggle();
+        let mut toggle_requested = self.wake.take_toggle();
         let tray_toggle_requested = self.wake.take_tray_toggle();
         let settings_requested = self.wake.take_settings();
+        let mut pending_show_ready = false;
+        if let Some(deadline) = self.pending_hotkey_show.take() {
+            let now = Instant::now();
+            let still_down = hotkey_keys_pressed(&self.config.hotkey);
+            if still_down && now < deadline {
+                self.pending_hotkey_show = Some(deadline);
+                toggle_requested = false;
+                ctx.request_repaint_after(Duration::from_millis(12));
+            } else {
+                toggle_requested = true;
+                pending_show_ready = true;
+            }
+        }
+        if !pending_show_ready
+            && toggle_requested
+            && self.hidden
+            && !self.wayland
+            && hotkey_keys_pressed(&self.config.hotkey)
+        {
+            // The compositor can swallow the shortcut key release while this
+            // window gains focus, leaving XWayland with a stuck key that
+            // repeats into the search box/IME. Show after the held keys are
+            // released (bounded), so the release arrives before focus moves.
+            self.pending_hotkey_show = Some(Instant::now() + Duration::from_millis(600));
+            toggle_requested = false;
+            ctx.request_repaint_after(Duration::from_millis(12));
+        }
         let activation_token = if toggle_requested || tray_toggle_requested {
             self.wake.take_toggle_token()
         } else {
@@ -5619,6 +5969,13 @@ impl eframe::App for KestrelApp {
             if self.action_palette.is_some() {
                 self.ui_action_palette(ctx, &theme);
             }
+            if self.search_ime_disabled {
+                // eframe/egui-winit enables the system IME whenever a mutable
+                // TextEdit reports an IME output. Clear it at the end of the
+                // launcher frame so search keystrokes are delivered directly
+                // (settings text fields keep their IME).
+                ctx.output_mut(|output| output.ime = None);
+            }
         }
         self.update_window_drag(ctx);
         self.post_frame(ctx);
@@ -5676,7 +6033,11 @@ fn x11_raise_and_focus(frame: &eframe::Frame) {
     let Ok(active_atom) = active_atom.reply().map(|reply| reply.atom) else {
         return;
     };
-    let message = ClientMessageEvent::new(32, window, active_atom, [1, 0, 0, 0, 0]);
+    // Source indication 2 means direct user action, so the window manager
+    // honors focus instead of applying focus-stealing prevention. This matters
+    // when a global shortcut shows the window while another Wayland client is
+    // focused.
+    let message = ClientMessageEvent::new(32, window, active_atom, [2, 0, 0, 0, 0]);
     let _ = connection.send_event(
         false,
         root,
@@ -5752,15 +6113,15 @@ fn ui_preview_placeholder(ui: &mut Ui, theme: &Theme, height: f32) {
             ui.set_max_height(height);
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("PREVIEW")
+                    RichText::new(tr("PREVIEW"))
                         .font(theme::bold(10.0))
                         .color(theme.faint),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
                         "Select a file, folder, image or clipboard item to preview it here.",
-                    )
+                    ))
                     .font(egui::FontId::proportional(11.5))
                     .color(theme.muted),
                 );
@@ -5786,7 +6147,7 @@ fn ui_preview_panel(
             ui.set_max_height(height);
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("PREVIEW")
+                    RichText::new(tr("PREVIEW"))
                         .font(theme::bold(10.0))
                         .color(theme.faint),
                 );
@@ -5810,7 +6171,7 @@ fn ui_preview_panel(
                         PreviewKind::Text { content, truncated } => {
                             if content.trim().is_empty() {
                                 ui.label(
-                                    RichText::new("(empty file)")
+                                    RichText::new(tr("(empty file)"))
                                         .font(egui::FontId::proportional(11.5))
                                         .color(theme.muted),
                                 );
@@ -5824,7 +6185,7 @@ fn ui_preview_panel(
                             if *truncated {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("… preview truncated")
+                                    RichText::new(tr("… preview truncated"))
                                         .font(egui::FontId::proportional(10.5))
                                         .color(theme.faint),
                                 );
@@ -5853,7 +6214,7 @@ fn ui_preview_panel(
                                 );
                             } else {
                                 ui.label(
-                                    RichText::new("Could not decode this image")
+                                    RichText::new(tr("Could not decode this image"))
                                         .font(egui::FontId::proportional(11.5))
                                         .color(theme.muted),
                                 );
@@ -5862,7 +6223,7 @@ fn ui_preview_panel(
                         PreviewKind::Directory { entries, total } => {
                             if entries.is_empty() {
                                 ui.label(
-                                    RichText::new("(empty folder)")
+                                    RichText::new(tr("(empty folder)"))
                                         .font(egui::FontId::proportional(11.5))
                                         .color(theme.muted),
                                 );
@@ -5887,9 +6248,11 @@ fn ui_preview_panel(
                         }
                         PreviewKind::Binary => {
                             ui.label(
-                                RichText::new("No text preview is available for this file type.")
-                                    .font(egui::FontId::proportional(11.5))
-                                    .color(theme.muted),
+                                RichText::new(tr(
+                                    "No text preview is available for this file type.",
+                                ))
+                                .font(egui::FontId::proportional(11.5))
+                                .color(theme.muted),
                             );
                         }
                     });
@@ -6071,7 +6434,11 @@ fn format_recorded_hotkey_with_super(
         }
     }
     if modifiers.alt {
-        parts.push("Alt".to_string());
+        parts.push(if cfg!(target_os = "macos") {
+            "Option".to_string()
+        } else {
+            "Alt".to_string()
+        });
     }
     if modifiers.shift {
         parts.push("Shift".to_string());
@@ -6152,12 +6519,128 @@ fn hotkey_spec_main_key(spec: &str) -> Option<egui::Key> {
 fn hotkey_guard_from_spec(spec: &str) -> Option<HotkeyGuard> {
     let key = hotkey_spec_main_key(spec)?;
     let text = hotkey_guard_text(key);
+    let now = Instant::now();
     Some(HotkeyGuard {
         key,
         text,
-        until: Instant::now() + Duration::from_millis(3000),
-        released_at: None,
+        until: now + Duration::from_secs(5),
+        last_activity: now,
+        released: false,
     })
+}
+
+fn display_shortcut(spec: &str) -> String {
+    let display = hotkey::display_hotkey(spec);
+    if !cfg!(target_os = "macos") {
+        return display;
+    }
+    let mut out = String::new();
+    for part in display.split('+') {
+        match part {
+            "Cmd" | "Super" => out.push('⌘'),
+            "Option" => out.push('⌥'),
+            "Ctrl" => out.push('⌃'),
+            "Shift" => out.push('⇧'),
+            other => out.push_str(other),
+        }
+    }
+    out
+}
+
+fn alias_keyword_counts(aliases: &[Alias]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for alias in aliases {
+        let keyword = alias.keyword.trim().to_lowercase();
+        if !keyword.is_empty() {
+            *counts.entry(keyword).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn alias_reserved_keywords(config: &Config) -> Vec<String> {
+    let mut reserved = vec![
+        "open".to_string(),
+        "find".to_string(),
+        "f".to_string(),
+        "fm".to_string(),
+        "a".to_string(),
+        "settings".to_string(),
+        "preferences".to_string(),
+    ];
+    reserved.extend(config.clipboard_keywords());
+    let snippet = config.snippet_keyword.trim().to_lowercase();
+    if !snippet.is_empty() {
+        reserved.push(snippet);
+    }
+    reserved
+}
+
+fn alias_issue(
+    alias: &Alias,
+    keyword_counts: &HashMap<String, usize>,
+    reserved: &[String],
+) -> Option<&'static str> {
+    if alias.name.trim().is_empty() {
+        return Some(tr("Name is required"));
+    }
+    let keyword = alias.keyword.trim().to_lowercase();
+    if keyword.is_empty() {
+        return Some(tr("Keyword is required"));
+    }
+    if reserved.contains(&keyword) {
+        return Some(tr("This keyword is reserved by a built-in prefix"));
+    }
+    if keyword_counts.get(&keyword).copied().unwrap_or(0) > 1 {
+        return Some(tr(
+            "Duplicate keyword: only the first matching alias is used",
+        ));
+    }
+    if alias.action.is_blank() {
+        return Some(tr("Target is required"));
+    }
+    if let ShortcutAction::Url { url } = &alias.action {
+        let url = url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Some(tr("URL aliases must start with http:// or https://"));
+        }
+    }
+    None
+}
+
+fn alias_preview(alias: &Alias) -> String {
+    let keyword = alias.keyword.trim();
+    let kind = AliasActionKind::of(&alias.action);
+    let target = AliasActionKind::target_text(&alias.action);
+    let sample = if target.contains("{query}") {
+        format!("{keyword} example")
+    } else {
+        keyword.to_string()
+    };
+    format!(
+        "{} `{}` → {} · {}",
+        tr("Example"),
+        sample,
+        kind.label(),
+        truncate_chars(target.trim(), 72)
+    )
+}
+
+fn next_alias_keyword(aliases: &[Alias]) -> String {
+    for index in 1..=9999 {
+        let candidate = if index == 1 {
+            "alias".to_string()
+        } else {
+            format!("alias{index}")
+        };
+        if !aliases
+            .iter()
+            .any(|alias| alias.keyword.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    "alias10000".to_string()
 }
 
 fn settings_card<R>(ui: &mut Ui, theme: &Theme, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
@@ -6177,7 +6660,7 @@ fn settings_card<R>(ui: &mut Ui, theme: &Theme, add_contents: impl FnOnce(&mut U
 
 fn settings_heading(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.label(
-        RichText::new(text)
+        RichText::new(crate::i18n::tr(text))
             .font(theme::bold(14.5))
             .color(theme.text),
     );
@@ -6185,7 +6668,7 @@ fn settings_heading(ui: &mut Ui, theme: &Theme, text: &str) {
 
 fn settings_hint(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.label(
-        RichText::new(text)
+        RichText::new(crate::i18n::tr(text))
             .font(egui::FontId::proportional(11.5))
             .color(theme.muted),
     );
@@ -6254,6 +6737,8 @@ fn settings_toggle_row(
     value: &mut bool,
 ) -> bool {
     let mut changed = false;
+    let title = crate::i18n::tr(title);
+    let description = crate::i18n::tr(description);
     settings_row_frame(ui, theme, |ui| {
         ui.horizontal(|ui| {
             let text_width = (ui.available_width() - 60.0).max(120.0);
@@ -6289,6 +6774,7 @@ fn settings_slider_row(
     add_slider: impl FnOnce(&mut Ui) -> egui::Response,
 ) -> bool {
     let mut changed = false;
+    let title = crate::i18n::tr(title);
     settings_row_frame(ui, theme, |ui| {
         ui.label(
             RichText::new(title)
@@ -6437,6 +6923,8 @@ fn styled_slider<T: SliderValue>(
 }
 
 fn settings_stat(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
+    let label = crate::i18n::tr(label);
+    let value = crate::i18n::tr(value);
     Frame::NONE
         .fill(theme.surface_alt)
         .stroke(Stroke::new(1.0_f32, theme.border))
@@ -6460,6 +6948,7 @@ fn settings_stat(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
 }
 
 fn settings_banner(ui: &mut Ui, theme: &Theme, text: &str, error: bool) {
+    let text = crate::i18n::tr(text);
     let color = if error { theme.danger } else { theme.success };
     Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(
@@ -6486,6 +6975,7 @@ fn settings_banner(ui: &mut Ui, theme: &Theme, text: &str, error: bool) {
 }
 
 fn choice_chip(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> egui::Response {
+    let label = crate::i18n::tr(label);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(84.0, 32.0), Sense::click());
     let painter = ui.painter().clone();
     let fill = if selected {
@@ -6570,10 +7060,14 @@ Rules:
 }
 
 fn settings_tab_info(tab: SettingsTab) -> (&'static str, &'static str) {
-    match tab {
+    let (title, description) = match tab {
         SettingsTab::General => (
             "General",
             "Hotkey, search behaviour and the health of your local indexes.",
+        ),
+        SettingsTab::Aliases => (
+            "Aliases",
+            "Reusable keyword shortcuts for searches, AI sites, folders, apps and commands. Default aliases like g, ds and docs can be edited, removed or extended.",
         ),
         SettingsTab::Appearance => (
             "Appearance",
@@ -6595,7 +7089,8 @@ fn settings_tab_info(tab: SettingsTab) -> (&'static str, &'static str) {
             "About",
             "Version, shortcuts and how Kestrel relates to the tools that inspired it.",
         ),
-    }
+    };
+    (crate::i18n::tr(title), crate::i18n::tr(description))
 }
 
 fn format_count(value: usize) -> String {
@@ -6646,11 +7141,12 @@ fn round_icon_corners(image: &mut image::RgbaImage, radius: f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_recorded_hotkey, format_recorded_hotkey_with_super, hide_to_tray_enabled,
-        hotkey_guard_from_spec, shortcut_from_item, toggle_should_hide, tray_toggle_should_hide,
-        use_compact_window, AliasActionKind,
+        alias_issue, alias_keyword_counts, format_recorded_hotkey,
+        format_recorded_hotkey_with_super, guard_text_matches, hide_to_tray_enabled,
+        hotkey_guard_from_spec, next_alias_keyword, shortcut_from_item, toggle_should_hide,
+        tray_toggle_should_hide, use_compact_window, AliasActionKind,
     };
-    use crate::config::ShortcutAction;
+    use crate::config::{Alias, ShortcutAction};
     use crate::model::{Action, ItemKind, LauncherItem};
     use eframe::egui::Modifiers;
 
@@ -6765,5 +7261,58 @@ mod tests {
             Action::Settings(None),
         );
         assert!(shortcut_from_item(&settings).is_none());
+    }
+
+    #[test]
+    fn hotkey_guard_matches_repeated_ime_text() {
+        assert!(guard_text_matches(Some("z"), "z"));
+        assert!(guard_text_matches(Some("z"), "zzzz"));
+        assert!(guard_text_matches(Some(" "), "   "));
+        assert!(!guard_text_matches(Some("z"), "zh"));
+        assert!(!guard_text_matches(None, "z"));
+    }
+
+    #[test]
+    fn alias_validation_and_default_keywords() {
+        let aliases = vec![
+            Alias {
+                name: "Search".into(),
+                keyword: "g".into(),
+                action: ShortcutAction::Url {
+                    url: "https://example.com?q={query}".into(),
+                },
+            },
+            Alias {
+                name: "Duplicate".into(),
+                keyword: "G".into(),
+                action: ShortcutAction::Url {
+                    url: "https://example.com".into(),
+                },
+            },
+        ];
+        let counts = alias_keyword_counts(&aliases);
+        let reserved = vec!["a".to_string(), "f".to_string()];
+        assert!(alias_issue(&aliases[0], &counts, &reserved).is_some());
+        let reserved_alias = Alias {
+            name: "Apps".into(),
+            keyword: "a".into(),
+            action: ShortcutAction::Path { path: "~/".into() },
+        };
+        assert!(alias_issue(&reserved_alias, &counts, &reserved).is_some());
+        let bad_url = Alias {
+            name: "Bad".into(),
+            keyword: "bad".into(),
+            action: ShortcutAction::Url {
+                url: "not-a-url".into(),
+            },
+        };
+        assert!(alias_issue(&bad_url, &counts, &reserved).is_some());
+        assert_eq!(next_alias_keyword(&aliases), "alias");
+        let with_alias = vec![Alias {
+            name: "Alias".into(),
+            keyword: "alias".into(),
+            action: ShortcutAction::Copy { text: "x".into() },
+        }];
+        assert_eq!(next_alias_keyword(&with_alias), "alias2");
     }
 }

@@ -172,9 +172,61 @@ pub fn ensure_portal_desktop_entry() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a portal host-registration error can be ignored because the portal
+/// version does not support registering host applications.
+pub fn host_registration_is_nonfatal(message: &str) -> bool {
+    message.contains("UnknownMethod")
+        || message.contains("UnknownInterface")
+        || message.contains("UnknownObject")
+        || message.contains("Connection already associated with an application ID")
+        || message.contains("Can't manually register")
+}
+
+/// Register Kestrel's reverse-DNS app ID with the host portal registry.
+///
+/// The connection must be the same D-Bus connection used for the portal
+/// request so the portal can associate the app ID with this client.
+pub async fn register_host_app(connection: &ashpd::zbus::Connection) -> Result<(), String> {
+    if running_in_sandbox() {
+        return Ok(());
+    }
+    let options: std::collections::HashMap<String, ashpd::zvariant::OwnedValue> =
+        std::collections::HashMap::new();
+    let registry: ashpd::zbus::Proxy<'_> = ashpd::zbus::proxy::Builder::new(connection)
+        .interface("org.freedesktop.host.portal.Registry")
+        .map_err(|error| format!("Invalid Wayland portal registry interface: {error}"))?
+        .path("/org/freedesktop/portal/desktop")
+        .map_err(|error| format!("Invalid Wayland portal registry path: {error}"))?
+        .destination("org.freedesktop.portal.Desktop")
+        .map_err(|error| format!("Invalid Wayland portal destination: {error}"))?
+        .build()
+        .await
+        .map_err(|error| format!("Could not connect to the Wayland portal registry: {error}"))?;
+    match registry
+        .call_method("Register", &(crate::APP_ID, options))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if host_registration_is_nonfatal(&error.to_string()) => Ok(()),
+        Err(error) => Err(format!(
+            "Could not register Kestrel as `{}` with the Wayland portal ({error}). \
+             The desktop portal requires a valid {}.desktop entry in an XDG application \
+             directory.",
+            crate::APP_ID,
+            crate::APP_ID
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_registration_ignores_only_unsupported_versions() {
+        assert!(host_registration_is_nonfatal("UnknownMethod"));
+        assert!(!host_registration_is_nonfatal("AccessDenied"));
+    }
 
     #[test]
     fn desktop_exec_quoting_and_marker_are_stable() {

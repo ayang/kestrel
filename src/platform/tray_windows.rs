@@ -230,9 +230,9 @@ unsafe fn show_context_menu(state: &TrayState) {
     if menu.is_null() {
         return;
     }
-    let show = wide("Show / Hide Kestrel");
-    let settings = wide("Settings…");
-    let quit = wide("Quit Kestrel");
+    let show = wide(crate::i18n::tr("Show / Hide Kestrel"));
+    let settings = wide(crate::i18n::tr("Settings…"));
+    let quit = wide(crate::i18n::tr("Quit Kestrel"));
     AppendMenuW(menu, MF_STRING, MENU_SHOW_HIDE, show.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_SETTINGS, settings.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());

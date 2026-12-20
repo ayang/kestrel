@@ -2,7 +2,7 @@
 
 本手册介绍 Kestrel 剪贴板历史（Clipboard History）功能的启用、搜索、复制、配置、数据存放位置、平台差异、限制与故障排查。
 
-> 一句话总结：剪贴板历史已经实现，默认关闭；开启后 Kestrel 在运行期间记录复制过的文本、图片（缓存为 PNG）和文件列表，在启动器里按 `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`）或输入 `clip`（别名 `cb`、`clipboard`）即可搜索并把某条内容放回系统剪贴板。可选开启 `Auto-paste after copy`，在复制后自动向先前聚焦的应用发送粘贴快捷键。
+> 一句话总结：剪贴板历史已经实现，默认关闭；开启后 Kestrel 在运行期间记录复制过的文本、图片（缓存为 PNG）和文件列表，在启动器里输入 `clip`（别名 `cb`、`clipboard`）即可搜索并把某条内容放回系统剪贴板。可选开启 `Auto-paste after copy`，在复制后自动向先前聚焦的应用发送粘贴快捷键，实现类似直接按 `Ctrl+V` 的插入效果。为避免与其他程序冲突，Kestrel 不再占用 `Ctrl+Shift+V`（macOS `Cmd+Shift+V`）。
 
 ## 1. 实现状态
 
@@ -14,7 +14,7 @@
 | macOS | 🟡 | 已通过 `arboard` 实现；当前仓库环境未在 macOS 主机上实际链接运行验证，CI 矩阵已配置。 |
 | Windows | 🟡 | 已通过 `arboard` 实现并纳入构建；功能矩阵标记为部分验证，未在 Windows 真机上单独完成剪贴板历史的完整交互验证。 |
 
-实现范围包括**文本、图片和文件列表剪贴板历史**。启动器内已有 `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`）快捷键。以下相关能力目前**未实现**：富文本格式保留、独立全局剪贴板历史热键、单条删除/置顶/加密、按应用排除或敏感内容过滤。
+实现范围包括**文本、图片和文件列表剪贴板历史**。启动器内通过关键字 `clip`（别名 `cb`、`clipboard`）打开；不再占用 `Ctrl+Shift+V`。以下相关能力目前**未实现**：富文本格式保留、独立全局剪贴板历史热键、单条删除/置顶/加密、按应用排除或敏感内容过滤。
 
 ## 2. 快速上手
 
@@ -28,14 +28,13 @@
 5. 根据需要在同一卡片中调整 **Maximum clips**（最大条数）和 **Keep clips for days**（保留天数）。
 6. 在任意应用中复制一段文本，等待约 1 秒。
 7. 显示 Kestrel：
-   - 直接按 `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`）打开剪贴板历史；
-   - 或在搜索框输入 `clip`（别名 `cb`、`clipboard`）：
+   - 在搜索框输入 `clip`（别名 `cb`、`clipboard`）：
      - 只输入关键字会列出全部历史（最新的在最前）；
      - 输入 `clip 关键字` 会在历史文本中模糊过滤。
 8. 用 `↑`/`↓` 选择条目：
    - 按 `Enter` 把该条完整文本复制回系统剪贴板，并隐藏启动器；
    - 按 `Ctrl+Enter` 或 `Ctrl+C`（macOS 为 `Cmd+Enter` / `Cmd+C`）复制，但保持启动器打开。
-9. 切换到目标应用，使用系统粘贴快捷键（如 `Ctrl+V` / `Cmd+V`）粘贴；如果在设置里开启了 `Auto-paste after copy`，Kestrel 会在复制后自动尝试粘贴（Linux 需要 xdotool/ydotool，macOS 可能需要辅助功能权限）。
+9. 切换到目标应用，使用系统粘贴快捷键（如 `Ctrl+V` / `Cmd+V`）粘贴；如果在 X11 会话里开启了 `Auto-paste after copy`，Kestrel 会在复制后通过 X11 XTest 自动尝试粘贴（macOS 可能需要辅助功能权限）。Wayland 下不提供自动粘贴，也不会为了粘贴打开远程控制会话。
 
 > 如果历史为空且功能处于关闭状态，使用 `clip`（或快捷键）会显示 “Clipboard history is off” 提示项；在该项上按 `Enter` 会直接打开 `Settings › Clipboard`。
 
@@ -50,8 +49,8 @@
 | `Record copied text` 开关 | 关闭 | 是否记录剪贴板文本。切换后立即生效：关闭后监控线程不再读取系统剪贴板；重新开启后会读取当前剪贴板中的文本并记入历史。关闭不会删除已有历史。 |
 | `Maximum clips` 滑块 | 200 | 最多保留多少条历史。设置页滑块范围 `20–1000`。 |
 | `Keep clips for days` 滑块 | 7 天 | 超过多少天的记录会被清理。范围为 `0–90`；`0` 表示永久保留（不受天数清理）。 |
-| 状态文字 | — | 显示 “N clips stored · enter `clip` or press Ctrl+Shift+V in the launcher”（macOS 显示 `Cmd+Shift+V`），即当前条数、主关键字和启动器内快捷键。 |
-| `Clear clipboard history` 按钮 | — | 清空 Kestrel 保存的全部历史记录，不可撤销。**只清空 Kestrel 的历史，不会清空系统当前剪贴板内容。** |
+| 状态文字 | — | 显示 “N clips stored · enter `clip` in the launcher”，即当前条数和主关键字。 |
+| `Clear clipboard history` 按钮 | — | 清空 Kestrelin the launcher”，即当前条数和主关键字
 
 卡片下方还有一条提示：剪贴板记录是可选开启的，默认关闭；数据保存在本机的 `clipboard.json` 中，图片缓存为 `clip-images/` 下的 PNG，文件列表保存路径。`Auto-paste after copy` 默认关闭。
 
@@ -94,14 +93,14 @@
 | `clipboard_keyword` | `"clip"` | 启动器中的主搜索关键字；快捷键填入的也是这个关键字。设置为空时会回退为 `clip`。设置页目前没有修改该关键字的输入框，需要手动编辑配置文件。 |
 | `clipboard_aliases` | `["cb", "clipboard"]` | 额外的搜索关键字别名，可留空。加载时会去空白、去重并从别名中移除与主关键字重复的项。 |
 
-旧配置兼容：如果旧版 `config.json` 仍保存默认的 `"clipboard_keyword": "clipboard"`，启动时会自动迁移为 `"clip"`，并保留 `cb`、`clipboard` 作为别名，因此 `clipboard`、`clip`、`cb` 都可以使用，快捷键也会填入较短的 `clip `。
+旧配置兼容：如果旧版 `config.json` 仍保存默认的 `"clipboard_keyword": "clipboard"`，启动时会自动迁移为 `"clip"`，并保留 `cb`、`clipboard` 作为别名，因此 `clipboard`、`clip`、`cb` 都可以使用。
 
 自定义关键字时的注意事项：
 
 - 关键字匹配不区分大小写；必须单独输入，或在关键字后跟空白字符再加过滤词，例如 `clip`、`clip foo`。`clipfoo` 不会触发剪贴板历史。
 - 实际可用关键字由主关键字和全部别名组成；`clipboard`、`cb`、`clipboard foo` 等别名写法与主关键字等价。
 - 若自定义关键字与 `open`、`find` 冲突，文件搜索优先；建议不要与其他内置搜索/片段关键字重复。
-- 修改关键字后需要 `reload` 或重启 Kestrel；快捷键会自动使用新的主关键字。
+- 修改关键字后需要 `reload` 或重启 Kestrel。
 
 ## 4. 日常使用
 
@@ -119,15 +118,13 @@
 
 ### 4.2 搜索剪贴板历史
 
-默认主关键字为 `clip`，默认别名是 `cb` 和 `clipboard`（可通过 `clipboard_keyword`、`clipboard_aliases` 修改）。剪贴板历史**不会混入普通应用/文件搜索**，必须使用关键字或启动器内快捷键进入。
-
-**快捷键入口**：在启动器界面按 `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`），搜索框会自动填入 `clip ` 并列出全部剪贴板历史；继续输入文字即可过滤。再次按下快捷键会回到全部历史列表。快捷键只作用于启动器窗口，不是全局热键。
+默认主关键字为 `clip`，默认别名是 `cb` 和 `clipboard`（可通过 `clipboard_keyword`、`clipboard_aliases` 修改）。剪贴板历史**不会混入普通应用/文件搜索**，必须使用关键字进入。为避免与其他程序的系统/应用快捷键冲突，启动器不再占用 `Ctrl+Shift+V`。
 
 | 输入示例 | 效果 |
 | --- | --- |
 | `clip`（或 `cb`、`clipboard`） | 列出全部历史，按复制时间从新到旧排列（受 `max_results` 限制，默认最多显示 60 条）。 |
 | `clip budget` | 在历史文本中模糊过滤，不区分大小写。 |
-| `clip 合同 2026` | 多个空格分隔词需要全部命中，词序无关。 |
+| 输入 `clip`（或别名） | 在启动器中打开剪贴板历史：列出全部历史并 |
 | `clip inv` | 子序列模糊匹配，可匹配 `invoice`、`inv_2026` 等。 |
 | `cb budget` / `clipboard budget` | 别名支持相同的过滤语法。 |
 
@@ -155,7 +152,6 @@
 
 | 操作 | 效果 |
 | --- | --- |
-| `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`） | 在启动器中直接打开剪贴板历史：搜索框填入主关键字（默认 `clip `）并列出全部历史。 |
 | `↑` / `↓` / `PageUp` / `PageDown` | 在结果列表中移动选择。 |
 | `Enter` | 将选中条目的完整文本写入系统剪贴板，并把启动器最小化隐藏。 |
 | `Ctrl+Enter` / `Ctrl+C`（macOS 为 `Cmd+Enter` / `Cmd+C`） | 复制选中条目的完整文本到剪贴板，保持启动器打开，并显示 “Copied to clipboard” 提示。 |
@@ -167,7 +163,7 @@
 复制行为补充：
 
 - 复制的是保存的完整文本（多行文本保持原有换行；如果原文本超过 200,000 字节，则复制的是截断后的保存版本）。
-- 默认不自动粘贴；开启 `Auto-paste after copy` 后，`Enter` 复制并隐藏窗口，约 0.25 秒后尝试向先前聚焦的应用发送 Ctrl+V / Cmd+V。图片条目会把图片放回剪贴板，文件条目会写入系统文件列表（Windows 通过 PowerShell `Set-Clipboard`，macOS 通过 AppleScript，Linux 回退为多行路径文本）。
+- 默认不自动粘贴；开启 `Auto-paste after copy` 后，`Enter` 复制并隐藏窗口，约 0.25 秒后尝试向先前聚焦的应用发送 Ctrl+V / Cmd+V。图片条目会把图片放回剪贴板，文件条目会写入系统文件列表（Windows 通过 PowerShell `Set-Clipboard`，macOS 通过 AppleScript，Linux 回退为多行路径文本）。Linux 仅在 X11 会话中通过 `x11rb` 直接使用 XTest（等待热键修饰键释放后发送 Ctrl+V，无需安装 xdotool）；Wayland 下不提供自动粘贴，也不会为了粘贴打开 XDG RemoteDesktop 远程控制会话。ydotool/xdotool 仅作为后备。
 - 当记录功能开启时，这次由 Kestrel 发起的剪贴板写入也会被监控线程看到，已存在的条目可能会被更新为最近一条（移到顶部）。这是监听系统剪贴板的自然结果。
 
 ## 5. 数据与隐私
@@ -225,7 +221,7 @@
 ### 6.2 当前不支持的能力
 
 - 不保留富文本格式（加粗/颜色等会丢失）。
-- Linux 下文件列表写回依赖多行路径文本（arboard 不支持通用文件列表剪贴板格式）；自动粘贴需要安装 xdotool 或 ydotool。
+- Linux 下文件列表写回依赖多行路径文本（arboard 不支持通用文件列表剪贴板格式）；自动粘贴仅在 X11 会话中通过 XTest 提供，Wayland 下不提供（不会打开远程控制会话）。
 - 只有启动器内快捷键，没有独立全局热键直接弹出剪贴板历史。
 - 没有独立的剪贴板历史窗口、“最近使用”分组或置顶/收藏。
 - 不支持删除单条记录（只能清空全部）。
@@ -270,11 +266,11 @@ clipboard history: 12 clips, collection enabled
 
 | 现象 | 可能原因与处理 |
 | --- | --- |
-| 输入 `clip` 或按 `Ctrl+Shift+V` 显示 “Clipboard history is off” | 功能未开启。按 `Enter` 直接进入 `Settings › Clipboard`，打开 `Record copied text`。 |
+| 输入 `clip` 显示 “Clipboard history is off” | 功能未开启。按 `Enter` 直接进入 `Settings › Clipboard`，打开 `Record copied text`。 |
 | 开启后没有记录新内容 | 确认 Kestrel 正在运行；确认复制的是非空纯文本（不是图片或文件）；等待约 1 秒；检查是否复制了与上次完全相同的内容（不会重复记录）；Wayland 下确认合成器支持 data-control。 |
 | 最小化/隐藏期间复制的文本看不到 | 先显示一次启动器让队列写入历史；不要在新内容入队后直接退出 Kestrel。 |
 | 搜索不到较早的记录 | 历史可能已达到 `Maximum clips` 上限或被保留天数清理；结果列表还受 `max_results`（默认 60）限制，可输入更多过滤词缩小范围。 |
-| 自定义关键字或别名不生效 | 检查 `config.json` 中的 `clipboard_keyword` 和 `clipboard_aliases`；关键字必须单独输入或后跟空格；修改后输入 `reload` 或重启；避免与 `open`/`find` 冲突。快捷键会自动使用主关键字。 |
+| 自定义关键字或别名不生效 | 检查 `config.json` 中的 `clipboard_keyword` 和 `clipboard_aliases`；关键字必须单独输入或后跟空格；修改后输入 `reload` 或重启；避免与 `open`/`find` 冲突。 |
 | 复制回剪贴板失败 | 查看启动器提示。Wayland 下可能是桌面不支持 data-control，或剪贴板被其他程序占用；尝试切换到 X11/XWayland 会话或重试。 |
 | 退出重启后历史丢失 | 检查 `clipboard.json` 所在数据目录是否可写；检查是否设置了 `KESTREL_DATA_DIR` 导致路径变化；运行 `kestrel doctor` 查看数据路径和条数。 |
 | 历史里有不想保留的敏感内容 | 立即关闭 `Record copied text`，点击 `Clear clipboard history`；必要时退出 Kestrel 后删除 `clipboard.json`，并按需清空系统剪贴板。 |
@@ -283,7 +279,7 @@ clipboard history: 12 clips, collection enabled
 ### 8.3 FAQ
 
 **Q：最快打开剪贴板历史的方式是什么？**
-A：在启动器窗口内按 `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`），或输入短关键字 `clip`（也支持 `cb`、`clipboard`）。
+A：在启动器窗口输入短关键字 `clip`（也支持 `cb`、`clipboard`）；为避免与其他程序冲突，Kestrel 不再占用 `Ctrl+Shift+V`。
 
 **Q：剪贴板历史默认开启吗？**
 A：不。默认关闭，必须在设置中主动开启。
@@ -295,8 +291,7 @@ A：不会，只保存纯文本。
 A：不会，只保留纯文本内容；多行换行会保留。
 
 **Q：按 Enter 后会自动粘贴到刚才的应用吗？**
-A：不会。Enter 只负责把文本复制回系统剪贴板并隐藏启动器，需要手动粘贴。
-
+A：默认不会；请在 X11 会话的 设置 › Clipboard 开启 `Auto-paste after copy`。开启后按 Enter 会复制并隐藏窗口，约 0.25 秒后通过 X11 XTest 向先前聚焦的应用发送 Ctrl+V / Cmd+V（macOS 可能需要辅助功能权限）。Wayland 下不提供自动粘贴，复制后请按 `Ctrl+V`。
 **Q：关闭记录会删除已有历史吗？**
 A：不会。关闭后已有历史仍可搜索和复制；需要清除时使用 `Clear clipboard history`。
 

@@ -106,48 +106,53 @@ fn default_true() -> bool {
 }
 
 fn default_hotkey() -> String {
-    // Alt+Space is a familiar launcher shortcut and avoids Ctrl+Space, which
-    // many input methods use to switch languages.
-    "Alt+Space".to_string()
+    // Alt/Option+Space is a familiar launcher shortcut and avoids Ctrl+Space
+    // (used by many input methods) and Cmd+Space (macOS Spotlight).
+    if cfg!(target_os = "macos") {
+        "Option+Space".to_string()
+    } else {
+        "Alt+Space".to_string()
+    }
 }
 
-fn default_web_searches() -> Vec<WebSearch> {
+/// Useful out-of-the-box aliases. Everything goes through the normal alias
+/// editor, so users can change or remove any of them.
+pub fn default_aliases() -> Vec<Alias> {
+    let url = |name: &str, keyword: &str, url: &str| Alias {
+        name: name.to_string(),
+        keyword: keyword.to_string(),
+        action: ShortcutAction::Url {
+            url: url.to_string(),
+        },
+    };
+    let path = |name: &str, keyword: &str, path: &str| Alias {
+        name: name.to_string(),
+        keyword: keyword.to_string(),
+        action: ShortcutAction::Path {
+            path: path.to_string(),
+        },
+    };
     vec![
-        WebSearch {
-            keyword: "g".into(),
-            name: "Google".into(),
-            url: "https://www.google.com/search?q={query}".into(),
-            enabled: true,
-        },
-        WebSearch {
-            keyword: "ddg".into(),
-            name: "DuckDuckGo".into(),
-            url: "https://duckduckgo.com/?q={query}".into(),
-            enabled: true,
-        },
-        WebSearch {
-            keyword: "w".into(),
-            name: "Wikipedia".into(),
-            url: "https://en.wikipedia.org/w/index.php?search={query}".into(),
-            enabled: true,
-        },
-        WebSearch {
-            keyword: "gh".into(),
-            name: "GitHub".into(),
-            url: "https://github.com/search?q={query}".into(),
-            enabled: true,
-        },
-        WebSearch {
-            keyword: "yt".into(),
-            name: "YouTube".into(),
-            url: "https://www.youtube.com/results?search_query={query}".into(),
-            enabled: true,
-        },
+        url("Google", "g", "https://www.google.com/search?q={query}"),
+        url("DuckDuckGo", "ddg", "https://duckduckgo.com/?q={query}"),
+        url(
+            "Wikipedia",
+            "w",
+            "https://en.wikipedia.org/w/index.php?search={query}",
+        ),
+        url("GitHub", "gh", "https://github.com/search?q={query}"),
+        url(
+            "YouTube",
+            "yt",
+            "https://www.youtube.com/results?search_query={query}",
+        ),
+        url("DeepSeek", "ds", "https://chat.deepseek.com/"),
+        url("ChatGPT", "gpt", "https://chatgpt.com/"),
+        url("Doubao", "db", "https://www.doubao.com/chat/"),
+        url("Qwen", "qw", "https://chat.qwen.ai/"),
+        path("Documents", "docs", "~/Documents"),
+        path("Downloads", "dl", "~/Downloads"),
     ]
-}
-
-fn default_fallbacks() -> Vec<String> {
-    vec!["g".into(), "w".into(), "ddg".into()]
 }
 
 /// User configuration. All fields have defaults so older config files keep working.
@@ -156,12 +161,14 @@ fn default_fallbacks() -> Vec<String> {
 pub struct Config {
     pub hotkey: String,
     pub dark_mode: bool,
+    /// UI language: "en" or "zh-CN".
+    pub language: String,
     /// One of: amber, teal, blue, rose, violet, lime.
     pub accent: String,
     /// Window panel opacity, 0.65..=1.0.
     pub opacity: f32,
-    pub show_web_fallbacks: bool,
-    pub fallback_searches: Vec<String>,
+    /// Legacy web searches from older config files; migrated to aliases.
+    #[serde(default, skip_serializing)]
     pub web_searches: Vec<WebSearch>,
     pub file_index_enabled: bool,
     pub file_roots: Vec<String>,
@@ -180,6 +187,9 @@ pub struct Config {
     pub snippets: Vec<Snippet>,
     pub max_results: usize,
     pub usage_ranking: bool,
+    /// Disable the system input method while typing in the launcher search box.
+    /// Pinyin matching still finds Chinese apps/files without an IME.
+    pub disable_search_ime: bool,
     pub hide_on_blur: bool,
     /// Hide the window from the taskbar when idle, leaving only the tray icon.
     pub hide_to_tray: bool,
@@ -204,11 +214,10 @@ impl Default for Config {
         Self {
             hotkey: default_hotkey(),
             dark_mode: true,
+            language: "en".into(),
             accent: "amber".into(),
             opacity: 0.97,
-            show_web_fallbacks: true,
-            fallback_searches: default_fallbacks(),
-            web_searches: default_web_searches(),
+            web_searches: Vec::new(),
             file_index_enabled: true,
             file_roots: Vec::new(),
             file_index_max: 120_000,
@@ -223,12 +232,13 @@ impl Default for Config {
             snippets: Vec::new(),
             max_results: 60,
             usage_ranking: true,
+            disable_search_ime: false,
             hide_on_blur: false,
             hide_to_tray: true,
             clipboard_keyword: DEFAULT_CLIPBOARD_KEYWORD.into(),
             clipboard_aliases: default_clipboard_aliases(),
             snippet_keyword: "snip".into(),
-            aliases: Vec::new(),
+            aliases: default_aliases(),
             favorites: Vec::new(),
             auto_paste: false,
             launcher_center: None,
@@ -308,6 +318,29 @@ impl Config {
         if self.snippet_keyword.trim().is_empty() {
             self.snippet_keyword = "snip".into();
         }
+        // Older configs stored Google/DuckDuckGo/etc. as built-in web searches.
+        // Convert them to normal aliases so there is one URL/keyword mechanism.
+        let legacy_web_searches = std::mem::take(&mut self.web_searches);
+        for search in legacy_web_searches {
+            let keyword = search.keyword.trim().to_lowercase();
+            let name = search.name.trim().to_string();
+            let url = search.url.trim().to_string();
+            if !search.enabled || keyword.is_empty() || name.is_empty() || url.is_empty() {
+                continue;
+            }
+            if self
+                .aliases
+                .iter()
+                .any(|alias| alias.keyword.eq_ignore_ascii_case(&keyword))
+            {
+                continue;
+            }
+            self.aliases.push(Alias {
+                name,
+                keyword,
+                action: ShortcutAction::Url { url },
+            });
+        }
         // Aliases need a keyword, a display name and a usable target; keep the
         // first entry for each keyword (case-insensitive).
         let mut seen_alias_keywords = std::collections::HashSet::new();
@@ -339,20 +372,12 @@ impl Config {
             seen_favorites.insert(favorite.id.clone())
         });
         self.favorites.truncate(500);
+        self.language = crate::i18n::Language::from_config(&self.language)
+            .code()
+            .to_string();
         let known_accent = ["amber", "teal", "blue", "rose", "violet", "lime"];
         if !known_accent.contains(&self.accent.as_str()) {
             self.accent = "amber".into();
-        }
-        // Keep at most one search per keyword and drop incomplete entries.
-        let mut seen = std::collections::HashSet::new();
-        self.web_searches.retain(|search| {
-            !search.keyword.trim().is_empty()
-                && !search.url.trim().is_empty()
-                && !search.name.trim().is_empty()
-                && seen.insert(search.keyword.to_lowercase())
-        });
-        if self.web_searches.is_empty() {
-            self.web_searches = default_web_searches();
         }
     }
 
@@ -403,12 +428,6 @@ impl Config {
         }
         keywords
     }
-
-    pub fn search_by_keyword(&self, keyword: &str) -> Option<&WebSearch> {
-        self.web_searches
-            .iter()
-            .find(|search| search.enabled && search.keyword.eq_ignore_ascii_case(keyword))
-    }
 }
 
 #[cfg(test)]
@@ -418,15 +437,40 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let config = Config::default();
-        assert!(config
-            .web_searches
-            .iter()
-            .any(|search| search.keyword == "g"));
+        assert!(config.aliases.iter().any(|alias| alias.keyword == "g"));
+        assert!(config.aliases.iter().any(|alias| alias.keyword == "ds"));
+        assert!(config.web_searches.is_empty());
         assert!(
             !config.clipboard_enabled,
             "clipboard history must be opt-in"
         );
+        assert!(!config.disable_search_ime);
         assert!((0.6..=1.0).contains(&config.opacity));
+        if cfg!(target_os = "macos") {
+            assert_eq!(config.hotkey, "Option+Space");
+        } else {
+            assert_eq!(config.hotkey, "Alt+Space");
+        }
+    }
+
+    #[test]
+    fn legacy_web_searches_migrate_to_aliases() {
+        let mut config: Config = serde_json::from_str(
+            r#"{"web_searches":[{"keyword":"g","name":"Google","url":"https://www.google.com/search?q={query}"}]}"#,
+        )
+        .unwrap();
+        config.sanitize();
+        let google = config
+            .aliases
+            .iter()
+            .find(|alias| alias.keyword == "g")
+            .expect("legacy web search should become an alias");
+        assert_eq!(google.name, "Google");
+        assert!(matches!(
+            &google.action,
+            ShortcutAction::Url { url } if url.contains("{query}")
+        ));
+        assert!(config.web_searches.is_empty());
     }
 
     #[test]

@@ -103,7 +103,7 @@ impl Tray for KestrelTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "Kestrel".into(),
-            description: "Kestrel launcher".into(),
+            description: crate::i18n::tr("Kestrel launcher").into(),
             ..Default::default()
         }
     }
@@ -116,7 +116,7 @@ impl Tray for KestrelTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             StandardItem {
-                label: "Show / Hide Kestrel".into(),
+                label: crate::i18n::tr("Show / Hide Kestrel").into(),
                 activate: Box::new(|tray: &mut KestrelTray| {
                     let token = event_activation_token();
                     (tray.toggle)(token);
@@ -125,7 +125,7 @@ impl Tray for KestrelTray {
             }
             .into(),
             StandardItem {
-                label: "Settings…".into(),
+                label: crate::i18n::tr("Settings…").into(),
                 activate: Box::new(|tray: &mut KestrelTray| {
                     let token = event_activation_token();
                     (tray.settings)(token);
@@ -135,7 +135,7 @@ impl Tray for KestrelTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit Kestrel".into(),
+                label: crate::i18n::tr("Quit Kestrel").into(),
                 activate: Box::new(|tray: &mut KestrelTray| (tray.quit)()),
                 ..Default::default()
             }

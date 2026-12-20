@@ -19,11 +19,11 @@ Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：
 | 应用扫描与启动 | ✅ | 🟡 | ✅ | Linux 解析 `.desktop` 与 PNG 图标，并扫描 `~/Applications`、`~/AppImages`、`~/Apps` 及配置的 `app_dirs` 中的 `.AppImage`/可执行便携程序；macOS 扫描 `.app`；Windows 扫描开始菜单、任务栏固定项、用户/公共/OneDrive 桌面以及 WindowsApps 里的 `.lnk/.url/.exe`，也扫描默认/配置的便携应用目录，通过 `Action::Launch` 启动（`.lnk/.url` 走 ShellExecute，`.exe` 直接启动），不再按普通文件打开；已在 Windows 真机验证扫描与从搜索结果启动 Notepad。macOS 代码未在本机运行。 |
 | 文件索引/搜索 | ✅ | 🟡 | 🟡 | 同一套后台索引；跨平台路径处理。索引就绪后通过 `notify` 监听配置根目录，事件防抖后增量增删/更新条目并延迟写回缓存；中文文件名支持拼音首字母匹配。文件搜索范围内的 `.AppImage`（Linux）、`.exe`（Windows）与 `.app`（macOS）会转换为应用条目并使用 `Action::Launch`/应用打开动作；`find` 仍只定位文件。macOS `.app` 目录会作为条目索引但不深入其内部。 |
 | 计算器/单位换算 | ✅ | ✅ | ✅ | 纯 Rust；另含日期/Unix 时间戳、颜色 RGB/HSL/HEX、Base64、SHA-256 内联小工具。 |
-| 网页搜索关键字与回退 | ✅ | ✅ | ✅ | 使用系统默认浏览器。 |
-| 剪贴板历史（文本/图片/文件列表） | ✅ | 🟡 | 🟡 | 由 `arboard` 实现；Linux Wayland 需要支持 data-control 的合成器。文本、图片（PNG 缓存到 `clip-images/`）和可识别的文件列表都保存在本机历史中；默认关闭；默认关键字 `clip`（别名 `cb`、`clipboard`），启动器内 `Ctrl+Shift+V`（macOS `Cmd+Shift+V`）可直接打开。`Auto-paste after copy` 默认关闭：Windows 使用 `SendInput`，macOS 通过 AppleScript（可能需要辅助功能权限），Linux 需要 ydotool 或 xdotool。使用与限制说明见 [CLIPBOARD.md](CLIPBOARD.md)。 |
+| 默认别名与外部打开 | ✅ | ✅ | ✅ | Google、DuckDuckGo、DeepSeek、Documents 等默认作为普通别名在 设置 › Aliases 中编辑或增删；URL 使用系统默认浏览器打开，`{query}` 会做 URL 编码。旧配置的 `web_searches` 会自动迁移为别名。 |
+| 剪贴板历史（文本/图片/文件列表） | ✅ | 🟡 | 🟡 | 由 `arboard` 实现；Linux Wayland 需要支持 data-control 的合成器。文本、图片（PNG 缓存到 `clip-images/`）和可识别的文件列表都保存在本机历史中；默认关闭；输入关键字 `clip`（别名 `cb`、`clipboard`）打开（不再占用 `Ctrl+Shift+V`）。`Auto-paste after copy` 默认关闭：Windows 使用 `SendInput`，macOS 通过 AppleScript（可能需要辅助功能权限）；Linux 仅在 X11 会话中通过 XTest 自动粘贴，Wayland 下不提供自动粘贴，也不会打开 XDG RemoteDesktop 远程控制会话；ydotool/xdotool 仅作为后备。使用与限制说明见 [CLIPBOARD.md](CLIPBOARD.md)。 |
 | 复制结果到剪贴板 | ✅ | ✅ | ✅ | 图片和文件列表可写回剪贴板（Windows 文件列表经 PowerShell `Set-Clipboard`，macOS 经 AppleScript，Linux 回退为多行路径文本）；可选自动粘贴。 |
 | 文本片段搜索/复制 | ✅ | ✅ | ✅ | 自动按键展开 ❌。 |
-| 收藏、别名与动作菜单 | ✅ | ✅ | ✅ | 空查询显示收藏；`Ctrl+K` 动作菜单支持打开、用其他应用打开、定位、复制、复制文件名、复制所在文件夹路径、固定/取消收藏、切换预览；设置 › General 可增删改别名（路径、URL、应用、复制文本、shell、启动程序、扩展命令，支持 `{query}`）。 |
+| 收藏、别名与动作菜单 | ✅ | ✅ | ✅ | 空查询显示收藏；`Ctrl+K`（macOS `Cmd+K`）动作菜单支持打开、用其他应用打开、定位、复制、复制文件名、复制所在文件夹路径、固定/取消收藏、切换预览；设置 › Aliases 独立页面可增删改别名（路径、URL、应用、复制文本、shell、启动程序、扩展命令，支持 `{query}`），并提供示例别名与配置校验。 |
 | 快速预览 | ✅ | ✅ | ✅ | `Ctrl+P` 切换右侧 280px 预览面板：文本片段、图片缩略图/尺寸、文件夹前 40 项、文件大小与修改时间；读取上限 12 KB / 4000 字符。 |
 | 热键录制与随系统启动 | ✅ | 🟡 | ✅ | 设置 › General 提供 `Record shortcut`（录制按键组合并自动应用；Esc 取消）和 `Launch at login`：Linux 写 `~/.config/autostart/kestrel.desktop`，macOS 写 `~/Library/LaunchAgents/dev.kestrel.Kestrel.plist`，Windows 写 `HKCU\\...\\Run`。 |
 | 系统命令 | 🟡 | 🟡 | 🟡 | 锁屏/睡眠/清空回收站按平台调用外部工具，未在所有桌面环境验证。 |

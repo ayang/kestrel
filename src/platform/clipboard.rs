@@ -479,6 +479,144 @@ pub fn set_text(handle: &mut Option<arboard::Clipboard>, text: &str) -> Result<(
         .map_err(|error| format!("Could not write to clipboard: {error}"))
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+const XK_CONTROL_L: u32 = 0xffe3;
+#[cfg(all(unix, not(target_os = "macos")))]
+const XK_V: u32 = 0x76;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE")
+        .map(|value| value.trim().eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Whether automatic paste is available without opening a desktop
+/// remote-control session or relying on external input-injection tools.
+///
+/// On Linux this intentionally stays X11-only: native Wayland compositors do
+/// not allow ordinary applications to synthesize arbitrary key events, and
+/// Kestrel avoids the XDG RemoteDesktop portal for clipboard paste.
+pub fn auto_paste_supported() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        !is_wayland_session()
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        true
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn keycode_for_keysym(
+    first_keycode: u8,
+    max_keycode: u8,
+    keysyms_per_keycode: usize,
+    keysyms: &[u32],
+    wanted: &[u32],
+) -> Option<u8> {
+    if keysyms_per_keycode == 0 || first_keycode > max_keycode {
+        return None;
+    }
+    let keycode_count = usize::from(max_keycode - first_keycode) + 1;
+    let available = keysyms.len() / keysyms_per_keycode;
+    let count = keycode_count.min(available);
+    let find_in_column = |column: usize| -> Option<u8> {
+        (0..count).find_map(|index| {
+            let keysym = *keysyms.get(index * keysyms_per_keycode + column)?;
+            wanted
+                .contains(&keysym)
+                .then(|| first_keycode + index as u8)
+        })
+    };
+    find_in_column(0).or_else(|| (1..keysyms_per_keycode).find_map(find_in_column))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn x11_xtest_paste() -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+
+    let (connection, screen_number) = x11rb::connect(None)
+        .map_err(|error| format!("could not connect to the X11 display ({error})"))?;
+    let screen = connection
+        .setup()
+        .roots
+        .get(screen_number)
+        .ok_or_else(|| "the X11 screen is unavailable".to_string())?;
+    let root = screen.root;
+    let setup = connection.setup();
+    let first = setup.min_keycode;
+    let max = setup.max_keycode;
+    let count = max
+        .checked_sub(first)
+        .and_then(|difference| difference.checked_add(1))
+        .ok_or_else(|| "the X11 keyboard range is invalid".to_string())?;
+    let mapping = connection
+        .get_keyboard_mapping(first, count)
+        .map_err(|error| format!("could not query the X11 keyboard mapping ({error})"))?
+        .reply()
+        .map_err(|error| format!("could not query the X11 keyboard mapping ({error})"))?;
+    let columns = usize::from(mapping.keysyms_per_keycode);
+    let control = keycode_for_keysym(first, max, columns, &mapping.keysyms, &[XK_CONTROL_L])
+        .ok_or_else(|| "the X11 keyboard has no Control_L key".to_string())?;
+    let v = keycode_for_keysym(first, max, columns, &mapping.keysyms, &[XK_V])
+        .ok_or_else(|| "the X11 keyboard has no v key".to_string())?;
+
+    // Like CopyQ, never turn Ctrl+V into Super+Ctrl+V when the hotkey
+    // modifier is still held while the launcher is closing.
+    const MODIFIER_KEYSYMS: [u32; 12] = [
+        0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xffed,
+        0xffee,
+    ];
+    let modifier_keycodes: Vec<u8> = MODIFIER_KEYSYMS
+        .iter()
+        .filter_map(|keysym| keycode_for_keysym(first, max, columns, &mapping.keysyms, &[*keysym]))
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    loop {
+        let keymap = connection
+            .query_keymap()
+            .map_err(|error| format!("could not query the X11 key state ({error})"))?
+            .reply()
+            .map_err(|error| format!("could not query the X11 key state ({error})"))?;
+        let held = modifier_keycodes.iter().any(|keycode| {
+            let byte = usize::from(keycode / 8);
+            let bit = keycode % 8;
+            keymap
+                .keys
+                .get(byte)
+                .is_some_and(|value| value & (1 << bit) != 0)
+        });
+        if !held {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("modifier keys are still pressed".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    for (event_type, keycode) in [
+        (KEY_PRESS_EVENT, control),
+        (KEY_PRESS_EVENT, v),
+        (KEY_RELEASE_EVENT, v),
+        (KEY_RELEASE_EVENT, control),
+    ] {
+        connection
+            .xtest_fake_input(event_type, keycode, x11rb::CURRENT_TIME, root, 0, 0, 0)
+            .map_err(|error| format!("could not synthesize the X11 key event ({error})"))?;
+        connection
+            .flush()
+            .map_err(|error| format!("could not flush the X11 key event ({error})"))?;
+        thread::sleep(Duration::from_millis(12));
+    }
+    Ok(())
+}
+
 /// Send a native paste keystroke to the previously focused application.
 pub fn simulate_paste() -> Result<(), String> {
     #[cfg(windows)]
@@ -536,6 +674,16 @@ pub fn simulate_paste() -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use crate::platform::open::command_exists;
+        use std::sync::Mutex;
+
+        static PASTE_LOCK: Mutex<()> = Mutex::new(());
+        let Ok(_guard) = PASTE_LOCK.try_lock() else {
+            return Ok(());
+        };
+        let x11_issue = match x11_xtest_paste() {
+            Ok(()) => return Ok(()),
+            Err(message) => message,
+        };
         if command_exists("ydotool") {
             let status = Command::new("ydotool")
                 .args(["key", "29:1", "47:1", "47:0", "29:0"])
@@ -552,7 +700,10 @@ pub fn simulate_paste() -> Result<(), String> {
                 return Ok(());
             }
         }
-        return Err("Auto-paste needs ydotool (Wayland) or xdotool (X11)".into());
+        return Err(format!(
+            "Auto-paste could not synthesize Ctrl+V ({x11_issue}); \
+             press Ctrl+V manually or install xdotool as a fallback"
+        ));
     }
     #[allow(unreachable_code)]
     Err("Auto-paste is not supported on this platform".into())
@@ -606,5 +757,24 @@ mod tests {
         assert!(parse_file_list("just some text").is_none());
         assert!(parse_file_list(&format!("{text}\nrelative/path")).is_none());
         let _ = fs::remove_file(&temp);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn x11_keycode_lookup_prefers_unshifted_keysyms() {
+        let keysyms = [0, 0, XK_V, 0x56, XK_CONTROL_L, 0, 0, 0];
+        assert_eq!(keycode_for_keysym(8, 11, 2, &keysyms, &[XK_V]), Some(9));
+        assert_eq!(
+            keycode_for_keysym(8, 11, 2, &keysyms, &[XK_CONTROL_L]),
+            Some(10)
+        );
+        assert_eq!(keycode_for_keysym(8, 11, 2, &keysyms, &[0x1234]), None);
+        assert_eq!(keycode_for_keysym(8, 11, 0, &keysyms, &[XK_V]), None);
+        assert_eq!(keycode_for_keysym(10, 8, 2, &keysyms, &[XK_V]), None);
+        let shifted_group = [0, 0, 0, XK_V];
+        assert_eq!(
+            keycode_for_keysym(8, 9, 2, &shifted_group, &[XK_V]),
+            Some(9)
+        );
     }
 }

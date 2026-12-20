@@ -31,6 +31,67 @@ pub struct FileEntry {
     pub modified: u64,
 }
 
+impl FileEntry {
+    /// Whether this entry is a regular image, audio or video file.
+    pub fn is_media(&self) -> bool {
+        !self.is_dir && is_media_name(&self.name_lower)
+    }
+}
+
+fn is_media_name(name_lower: &str) -> bool {
+    let Some((_, extension)) = name_lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension,
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "svg"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "ico"
+            | "mp4"
+            | "m4v"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "webm"
+            | "flv"
+            | "wmv"
+            | "mpg"
+            | "mpeg"
+            | "ts"
+            | "3gp"
+            | "ogv"
+            | "mp3"
+            | "flac"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "wma"
+            | "aiff"
+            | "aif"
+            | "mid"
+            | "midi"
+            | "amr"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKindFilter {
+    All,
+    Media,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FileIndex {
     pub entries: Vec<FileEntry>,
@@ -560,6 +621,16 @@ where
 impl FileIndex {
     /// Return up to `limit` scored entries for a non-empty lowercase query.
     pub fn search(&self, query_lower: &str, limit: usize) -> Vec<(f32, &FileEntry)> {
+        self.search_filtered(query_lower, limit, FileKindFilter::All)
+    }
+
+    /// Search the index with an optional file-kind filter.
+    pub fn search_filtered(
+        &self,
+        query_lower: &str,
+        limit: usize,
+        filter: FileKindFilter,
+    ) -> Vec<(f32, &FileEntry)> {
         if query_lower.trim().is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -573,6 +644,9 @@ impl FileIndex {
         let mut scratch = fuzzy::Scratch::default();
         let mut matches: Vec<(f32, &FileEntry)> = Vec::new();
         for entry in &self.entries {
+            if filter == FileKindFilter::Media && !entry.is_media() {
+                continue;
+            }
             // Reject non-matches with a cheap subsequence scan before running
             // the dynamic program; most indexed files fail here immediately.
             let name_candidate = fuzzy::could_match_terms(query, &entry.name_lower);
@@ -1002,5 +1076,42 @@ mod tests {
         let still_present = index.entries.iter().any(|e| e.path.starts_with(&folder));
         assert!(!still_present);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_filter_only_returns_media_files() {
+        let entry = |name: &str, is_dir: bool| FileEntry {
+            path: PathBuf::from("/home/user").join(name),
+            name_lower: name.to_lowercase(),
+            rel_lower: name.to_lowercase(),
+            pinyin_lower: String::new(),
+            is_dir,
+            size: 1,
+            modified: 0,
+        };
+        let index = FileIndex {
+            entries: vec![
+                entry("holiday.mp4", false),
+                entry("holiday.jpg", false),
+                entry("holiday.flac", false),
+                entry("holiday.pdf", false),
+                entry("holiday.txt", false),
+                entry("holiday.png", true),
+            ],
+            truncated: false,
+            ready: true,
+        };
+        let media: Vec<&str> = index
+            .search_filtered("holiday", 10, FileKindFilter::Media)
+            .into_iter()
+            .map(|(_, entry)| entry.name_lower.as_str())
+            .collect();
+        assert_eq!(media.len(), 3);
+        assert!(media.contains(&"holiday.mp4"));
+        assert!(media.contains(&"holiday.jpg"));
+        assert!(media.contains(&"holiday.flac"));
+        assert!(!media.contains(&"holiday.pdf"));
+        assert!(!media.contains(&"holiday.png"));
+        assert_eq!(index.search("holiday", 10).len(), 6);
     }
 }

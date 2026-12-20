@@ -26,7 +26,7 @@ GUI:
     (no arguments), --show     Show the launcher (starts it if needed)
 
 COMMANDS:
-    search <query>             Search apps, files, extensions and web actions in the terminal
+    search <query>             Search apps, files, extensions and aliases in the terminal
     list-presets               List built-in preset extensions
     install-preset <preset>    Install a built-in preset extension and enable it
     install-extension <dir>    Install an extension directory (disabled unless --enabled)
@@ -41,9 +41,9 @@ OPTIONS:
     -h, --help                 Print this help
 
 EXAMPLES:
-    kestrel install-preset deepseek
+    kestrel install-preset workbuddy
     kestrel install-extension examples/extensions/text-tools --enabled
-    kestrel run-extension ai.deepseek open "hello world" --dry-run
+    kestrel run-extension agent.workbuddy open "hello world" --dry-run
     kestrel search "budget"
 "#;
 

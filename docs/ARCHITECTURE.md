@@ -41,12 +41,13 @@ KestrelApp（主线程，egui 事件循环）
 
 - `>`：命令模式，打开外部终端（空 `>` 打开交互终端，否则运行用户输入的命令并在结束后保留 shell）；终端由配置或自动检测选择，不内置终端模拟器；
 - `open` / `find`：文件索引（`find` 在主操作中调用文件管理器定位）；
+- `f` / `fm` / `a`：单/双字母前缀模式，必须后跟空白才生效（避免打字时抢占普通查询）：`f <名称>` 只搜文件并直接打开，`fm <名称>` 只搜图片/音频/视频等媒体文件（按扩展名过滤，跳过目录），`a <名称>` 只搜应用程序；
 - 剪贴板关键字、片段关键字、`settings`/`preferences`；
-- 内置系统命令、别名关键字（`{query}` 模板替换）、网页搜索关键字；
+- 内置系统命令、别名关键字（`{query}` 模板替换）；Google、DeepSeek 等网页搜索只是默认别名，不再有独立的内置网页搜索/回退路径；
 - 空查询：收藏项 → 常用应用 → 设置入口；
-- 普通查询：计算器/内联工具结果（最高分）→ 系统命令 → 收藏作为优先层；应用程序与文件按同一套相关度分数统一排序，最后是回退网页搜索。
+- 普通查询：计算器/内联工具结果（最高分）→ 系统命令 → 收藏作为优先层；应用程序与文件按同一套相关度分数统一排序。
 
-普通结果使用 O(mn) 动态规划模糊匹配分数，并加较小的使用频率/最近使用加成（使用频率按 60 天半衰期做 frecency 衰减）：连续匹配优先于词边界首字母（如 `vsc` 匹配 `visual studio code`），词内跳跃受限，跨长元数据随意分散的字符会被过滤，完全相同的名称/token 有额外加成。应用搜索按字段分层加权：显示名称最高，本地化/默认英文名与拼音次之，`Keywords`/`GenericName` 明确关键词再次，`Comment` 描述较低，桌面文件名/可执行文件名/父目录等路径派生文本最低；拼音字段只由汉字生成（同时提供首字母与完整拼音 token，如 `微信` → `wx`/`weixin`），不重复 ASCII 名称/别名；对于只带英文名称的常见系统应用（日历、计算器、文件管理器等），扫描时会补充内置中文别名，因此同样可以用中文或拼音找到。元数据与拼音按词匹配，且只保留当前 locale 的翻译描述并限制搜索串长度，避免不同翻译/描述词拼出偶然子序列或路径巧合压过真正的文件名匹配。文件名匹配权重高于路径匹配，文件名中的连续命中会排在路径中分散命中的前面。ASCII 查询除了匹配名称/元数据原文，还会匹配预计算的中文拼音首字母与完整拼音串（应用在扫描时生成，文件在索引/缓存中保存），因此 `wx`、`weixin` 都可以发现「微信」。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。没有结果且启用回退时，会生成网页搜索条目。
+普通结果使用 O(mn) 动态规划模糊匹配分数，并加较小的使用频率/最近使用加成（使用频率按 60 天半衰期做 frecency 衰减）：连续匹配优先于词边界首字母（如 `vsc` 匹配 `visual studio code`），词内跳跃受限，跨长元数据随意分散的字符会被过滤，完全相同的名称/token 有额外加成。应用搜索按字段分层加权：显示名称最高，本地化/默认英文名与拼音次之，`Keywords`/`GenericName` 明确关键词再次，`Comment` 描述较低，桌面文件名/可执行文件名/父目录等路径派生文本最低；拼音字段只由汉字生成（同时提供首字母与完整拼音 token，如 `微信` → `wx`/`weixin`），不重复 ASCII 名称/别名；对于只带英文名称的常见系统应用（日历、计算器、文件管理器等），扫描时会补充内置中文别名，因此同样可以用中文或拼音找到。元数据与拼音按词匹配，且只保留当前 locale 的翻译描述并限制搜索串长度，避免不同翻译/描述词拼出偶然子序列或路径巧合压过真正的文件名匹配。文件名匹配权重高于路径匹配，文件名中的连续命中会排在路径中分散命中的前面。ASCII 查询除了匹配名称/元数据原文，还会匹配预计算的中文拼音首字母与完整拼音串（应用在扫描时生成，文件在索引/缓存中保存），因此 `wx`、`weixin` 都可以发现「微信」。所有字符串都在排序前计算为分数，排序后截断到 `max_results`。别名与收藏统一存放在配置的 `aliases`/`favorites` 中，设置 › Aliases 提供独立编辑页（示例模板、类型提示、重复/保留关键字与 URL 校验、预览）；旧版 `web_searches` 在 `Config::sanitize()` 中迁移为 URL 别名。设置 › General 的 `Disable input method in search`（`disable_search_ime`，默认 `false`）会在禁用时清除启动器搜索框帧末尾的 egui IME 输出，让按键直接进入搜索框而不触发系统输入法（拼音首字母/全拼匹配仍可查找中文应用和文件）；设置页中的文本框不受该选项影响。该选项在启动时读取并在整个进程生命周期内保持不变，修改后需要重启 Kestrel 才能生效，以避免在已聚焦的 X11 窗口上反复销毁/重建 XIM 上下文导致输入法失去焦点。X11/XWayland 窗口在启动前还会读取根窗口的 `XIM_SERVERS`：若 `XMODIFIERS` 指向的 XIM 服务与桌面实际注册的服务不一致（例如 `XMODIFIERS=@im=fcitx5` 但桌面只提供 `@server=ibus`），会仅对 Kestrel 进程改用已注册的服务名，避免 winit 回退到无输入法的本地 XIM。界面语言由 `src/i18n.rs` 管理，`config.json` 的 `language` 支持 `en` 与 `zh-CN`，设置 › General › Language 可即时切换（托盘菜单等启动时创建的文本在重启后更新）；英文字符串同时作为翻译键，未翻译的动态内容回退英文。
 
 ### 内联补全
 
@@ -75,7 +76,7 @@ KestrelApp（主线程，egui 事件循环）
 - 监控线程仅在此标志为真时访问剪贴板，间隔 300ms；文本按最近值去重，图片按采样哈希去重并在工作线程 PNG 编码后发送文件名与字节。
 - 文本若可识别为文件列表（`file://` URI 或每行一个已存在的绝对路径）会存为 Files 条目；图片保存到 `data/clip-images/` 并随历史清理删除孤儿文件。
 - 主线程 lazy 创建另一个 `arboard::Clipboard` 来写入；这样在 X11/Wayland 下进程存活期间保持剪贴板所有者。图片通过 `set_image` 写回，文件列表按平台写入剪贴板。
-- 可选 `auto_paste` 在复制动作隐藏窗口后延迟约 240ms 调用平台粘贴快捷键（Windows `SendInput`，macOS AppleScript，Linux ydotool/xdotool）。
+- 可选 `auto_paste` 在复制动作隐藏窗口后延迟约 240ms 调用平台粘贴快捷键（Windows `SendInput`，macOS AppleScript，Linux X11 通过 `x11rb` XTest；Wayland 不提供自动粘贴，也不会为了粘贴打开 XDG RemoteDesktop portal；ydotool/xdotool 仅作为后备）。
 - 历史用 JSON 持久化；写入、去重、保留期和数量上限由 `ClipboardHistory` 保证。文本上限 200 KB。
 
 ### 快速预览与动作菜单
@@ -131,7 +132,7 @@ KestrelApp（主线程，egui 事件循环）
 - 打开与定位：`platform/open.rs`；Linux 用 `xdg-open` 与常见文件管理器，macOS 用 `open -R`，Windows 用 Explorer `/select`。
 - 系统命令：`platform/system.rs`。
 - 路径：`platform/paths.rs` 使用各平台惯例目录并支持环境变量覆盖，便于测试与便携部署。
-- 热键：`platform/hotkey.rs` 负责解析、X11/Windows/macOS 注册、Wayland portal 会话与错误恢复。默认 `Alt+Space` 避免与中文输入法常用的 `Ctrl+Space` 冲突；可在设置中更改。
+- 热键：`platform/hotkey.rs` 负责解析、X11/Windows/macOS 注册、Wayland portal 会话与错误恢复。默认 `Alt+Space`（macOS 为 `Option+Space`，避免与 Spotlight 的 `Cmd+Space` 冲突）并避开中文输入法常用的 `Ctrl+Space`；可在设置中更改。关于页会按当前配置动态显示主热键，macOS 使用 ⌘/⌥/⌃/⇧ 符号。
 - Wayland 激活：`platform/wayland_activation.rs` 把 portal activation token 应用到当前窗口；使用原始 `wl_display` 指针和独立事件队列，避免接管 winit 的事件队列。
 
 ## 错误处理

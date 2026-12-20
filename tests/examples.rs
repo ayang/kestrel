@@ -29,12 +29,8 @@ fn example_extension_has_multiple_script_commands() {
 }
 
 #[test]
-fn presets_cover_ai_sites_and_local_agents() {
+fn presets_cover_local_agents() {
     let ids: Vec<&str> = builtin_presets().iter().map(|preset| preset.id).collect();
-    assert!(ids.contains(&"ai.deepseek"));
-    assert!(ids.contains(&"ai.chatgpt"));
-    assert!(ids.contains(&"ai.doubao"));
-    assert!(ids.contains(&"ai.qwen"));
     assert!(ids.contains(&"agent.workbuddy"));
     assert!(ids.contains(&"agent.deepseek-harness"));
     assert_eq!(
@@ -45,24 +41,6 @@ fn presets_cover_ai_sites_and_local_agents() {
 
 #[test]
 fn builtin_preset_actions_are_declarative_and_validated() {
-    let extension = find_preset("deepseek").unwrap().manifest();
-    let command = extension.command("open").unwrap();
-    let outcome = run_command(&extension, command, "hello world", "ds");
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(
-        outcome.effects,
-        vec![
-            Effect::Copy("hello world".into()),
-            Effect::OpenUrl("https://chat.deepseek.com/".into())
-        ]
-    );
-    let outcome = run_command(&extension, command, "", "ds");
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(
-        outcome.effects,
-        vec![Effect::OpenUrl("https://chat.deepseek.com/".into())]
-    );
-
     let workbuddy = find_preset("workbuddy").unwrap().manifest();
     let outcome = run_command(
         &workbuddy,

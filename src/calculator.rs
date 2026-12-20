@@ -23,8 +23,8 @@ enum CalcError {
 impl CalcError {
     fn message(&self) -> &'static str {
         match self {
-            CalcError::Syntax => "Invalid expression",
-            CalcError::Math => "Cannot evaluate this expression",
+            CalcError::Syntax => crate::i18n::tr("Invalid expression"),
+            CalcError::Math => crate::i18n::tr("Cannot evaluate this expression"),
         }
     }
 }

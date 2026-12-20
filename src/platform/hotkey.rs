@@ -277,6 +277,119 @@ pub fn super_key_pressed() -> bool {
     false
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn hotkey_token_keysym(token: &str) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    let named = match lower.as_str() {
+        "space" | "spacebar" => 0x20,
+        "enter" | "return" => 0xff0d,
+        "esc" | "escape" => 0xff1b,
+        "tab" => 0xff09,
+        "backspace" => 0xff08,
+        "up" | "arrowup" => 0xff52,
+        "down" | "arrowdown" => 0xff54,
+        "left" | "arrowleft" => 0xff51,
+        "right" | "arrowright" => 0xff53,
+        "pageup" => 0xff55,
+        "pagedown" => 0xff56,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "insert" => 0xff63,
+        "delete" => 0xffff,
+        "backtick" | "backquote" | "grave" => 0x60,
+        "comma" | "," => 0x2c,
+        "period" | "." => 0x2e,
+        "slash" | "/" => 0x2f,
+        "semicolon" | ";" => 0x3b,
+        "quote" | "'" => 0x27,
+        "bracketleft" | "[" => 0x5b,
+        "bracketright" | "]" => 0x5d,
+        "backslash" | "\\" => 0x5c,
+        "minus" | "-" => 0x2d,
+        "equal" | "=" => 0x3d,
+        _ => 0,
+    };
+    if named != 0 {
+        return Some(named);
+    }
+    let mut chars = token.chars();
+    if let (Some(character), None) = (chars.next(), chars.next()) {
+        if character.is_ascii_alphanumeric() {
+            return Some(character as u32);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(number) = rest.parse::<u8>() {
+            if (1..=24).contains(&number) {
+                return Some(0xffbe + u32::from(number) - 1);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the configured global shortcut's main key or any modifier is
+/// currently held in X11/XWayland key state.
+///
+/// Returns `None` when the key state cannot be queried. After a global
+/// shortcut activates, the desktop can swallow the key release while the
+/// launcher window gains focus, leaving XWayland with a stuck key that repeats
+/// into the search box and IME. Waiting for release before showing avoids that.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn hotkey_keys_pressed(spec: &str) -> Option<bool> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let token = spec
+        .split('+')
+        .map(str::trim)
+        .rfind(|token| !token.is_empty())?;
+    let main_keysym = hotkey_token_keysym(token)?;
+    let (connection, _screen) = x11rb::connect(None).ok()?;
+    let setup = connection.setup();
+    let first = setup.min_keycode;
+    let max = setup.max_keycode;
+    let count = max.checked_sub(first)?.checked_add(1)?;
+    let mapping = connection
+        .get_keyboard_mapping(first, count)
+        .ok()?
+        .reply()
+        .ok()?;
+    let per_keycode = usize::from(mapping.keysyms_per_keycode);
+    if per_keycode == 0 {
+        return None;
+    }
+    let keycode_count = usize::from(count).min(mapping.keysyms.len() / per_keycode);
+    let find_keycode = |wanted: u32| -> Option<u8> {
+        let find_column = |column: usize| -> Option<u8> {
+            (0..keycode_count).find_map(|index| {
+                let keysym = *mapping.keysyms.get(index * per_keycode + column)?;
+                (keysym == wanted).then(|| first + index as u8)
+            })
+        };
+        find_column(0).or_else(|| (1..per_keycode).find_map(find_column))
+    };
+    let main_keycode = find_keycode(main_keysym)?;
+    let mut keycodes = vec![main_keycode];
+    for keysym in [
+        0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xffed,
+        0xffee,
+    ] {
+        if let Some(keycode) = find_keycode(keysym) {
+            keycodes.push(keycode);
+        }
+    }
+    let keymap = connection.query_keymap().ok()?.reply().ok()?;
+    Some(keycodes.iter().any(|keycode| {
+        let byte = usize::from(keycode / 8);
+        let bit = keycode % 8;
+        keymap
+            .keys
+            .get(byte)
+            .is_some_and(|value| value & (1 << bit) != 0)
+    }))
+}
+
 /// Owns the OS global hotkey registration. Registration failures are returned
 /// to the caller and never crash the application.
 pub struct HotkeyService {
@@ -585,52 +698,10 @@ async fn bind_portal_shortcut<'a>(
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn host_registration_is_nonfatal(message: &str) -> bool {
-    message.contains("UnknownMethod")
-        || message.contains("UnknownInterface")
-        || message.contains("UnknownObject")
-        || message.contains("Connection already associated with an application ID")
-        || message.contains("Can't manually register")
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
 fn prepare_portal_desktop_entry() -> Result<(), String> {
     crate::platform::portal_identity::ensure_portal_desktop_entry().map_err(|error| {
         format!("Could not prepare Kestrel's desktop entry for the Wayland portal: {error}")
     })
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-async fn register_portal_host_app(shortcuts: &GlobalShortcuts<'_>) -> Result<(), String> {
-    if crate::platform::portal_identity::running_in_sandbox() {
-        return Ok(());
-    }
-    let options: std::collections::HashMap<String, ashpd::zvariant::OwnedValue> =
-        std::collections::HashMap::new();
-    let registry: ashpd::zbus::Proxy<'_> = ashpd::zbus::proxy::Builder::new(shortcuts.connection())
-        .interface("org.freedesktop.host.portal.Registry")
-        .map_err(|error| format!("Invalid Wayland portal registry interface: {error}"))?
-        .path("/org/freedesktop/portal/desktop")
-        .map_err(|error| format!("Invalid Wayland portal registry path: {error}"))?
-        .destination("org.freedesktop.portal.Desktop")
-        .map_err(|error| format!("Invalid Wayland portal destination: {error}"))?
-        .build()
-        .await
-        .map_err(|error| format!("Could not connect to the Wayland portal registry: {error}"))?;
-    match registry
-        .call_method("Register", &(crate::APP_ID, options))
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(error) if host_registration_is_nonfatal(&error.to_string()) => Ok(()),
-        Err(error) => Err(format!(
-            "Could not register Kestrel as `{}` with the Wayland portal ({error}). \
-             The desktop portal requires a valid {}.desktop entry in an XDG application \
-             directory.",
-            crate::APP_ID,
-            crate::APP_ID
-        )),
-    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -672,7 +743,9 @@ async fn portal_task(
             return;
         }
     };
-    if let Err(message) = register_portal_host_app(&shortcuts).await {
+    if let Err(message) =
+        crate::platform::portal_identity::register_host_app(shortcuts.connection()).await
+    {
         publish_portal_status(
             &status,
             HotkeyStatus::Failed {
@@ -691,6 +764,20 @@ async fn portal_task(
                 HotkeyStatus::Failed {
                     requested: current_spec,
                     message: format!("Could not listen for Wayland shortcut activations: {error}"),
+                },
+                &repaint,
+            );
+            return;
+        }
+    };
+    let deactivated = match shortcuts.receive_deactivated().await {
+        Ok(stream) => stream,
+        Err(error) => {
+            publish_portal_status(
+                &status,
+                HotkeyStatus::Failed {
+                    requested: current_spec,
+                    message: format!("Could not listen for Wayland shortcut releases: {error}"),
                 },
                 &repaint,
             );
@@ -723,7 +810,11 @@ async fn portal_task(
         }
     }
     tokio::pin!(activated);
+    tokio::pin!(deactivated);
+    let mut deactivated_ended = false;
+    let mut pending_activation: Option<(Option<String>, tokio::time::Instant)> = None;
     loop {
+        let pending_deadline = pending_activation.as_ref().map(|(_, deadline)| *deadline);
         tokio::select! {
             event = activated.next() => {
                 match event {
@@ -733,7 +824,15 @@ async fn portal_task(
                             .get("activation_token")
                             .and_then(|value| value.downcast_ref::<&str>().ok())
                             .map(str::to_owned);
-                        activate(activation_token);
+                        // Wait for the matching Deactivated signal so the
+                        // shortcut key and modifiers are released before the
+                        // launcher takes focus. Showing while the key is down
+                        // can leave XWayland/XIM with a stuck key that repeats
+                        // into the search box.
+                        pending_activation = Some((
+                            activation_token,
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(600),
+                        ));
                     }
                     Some(_) => {}
                     None => {
@@ -752,8 +851,32 @@ async fn portal_task(
                     }
                 }
             }
+            event = deactivated.next(), if !deactivated_ended => {
+                match event {
+                    Some(event) if event.shortcut_id() == current_id.as_str() => {
+                        if let Some((token, _)) = pending_activation.take() {
+                            activate(token);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        deactivated_ended = true;
+                    }
+                }
+            }
+            () = async move {
+                match pending_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some((token, _)) = pending_activation.take() {
+                    activate(token);
+                }
+            }
             command = commands.recv() => {
                 let Some(spec) = command else { break; };
+                pending_activation = None;
                 current_spec = spec;
                 current_id = portal_shortcut_id(&current_spec);
                 // Close the previous session first: a desktop portal may keep
@@ -801,6 +924,16 @@ impl Default for HotkeyService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn maps_hotkey_tokens_to_x11_keysyms() {
+        assert_eq!(hotkey_token_keysym("Z"), Some(0x5a));
+        assert_eq!(hotkey_token_keysym("z"), Some(0x7a));
+        assert_eq!(hotkey_token_keysym("Space"), Some(0x20));
+        assert_eq!(hotkey_token_keysym("F9"), Some(0xffc6));
+        assert_eq!(hotkey_token_keysym("not-a-key"), None);
+    }
 
     #[test]
     fn parses_common_accelerators() {

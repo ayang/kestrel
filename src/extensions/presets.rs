@@ -87,34 +87,6 @@ impl Preset {
 
 pub const BUILTIN_PRESETS: &[Preset] = &[
     Preset {
-        id: "ai.deepseek",
-        name: "DeepSeek",
-        description: "Open DeepSeek and copy the query to the clipboard",
-        keywords: &["ds", "deepseek"],
-        target: PresetTarget::Url("https://chat.deepseek.com/"),
-    },
-    Preset {
-        id: "ai.chatgpt",
-        name: "ChatGPT",
-        description: "Open ChatGPT and copy the query to the clipboard",
-        keywords: &["gpt", "chatgpt"],
-        target: PresetTarget::Url("https://chatgpt.com/"),
-    },
-    Preset {
-        id: "ai.doubao",
-        name: "Doubao",
-        description: "Open Doubao and copy the query to the clipboard",
-        keywords: &["db", "doubao"],
-        target: PresetTarget::Url("https://www.doubao.com/chat/"),
-    },
-    Preset {
-        id: "ai.qwen",
-        name: "Qwen",
-        description: "Open Qwen and copy the query to the clipboard",
-        keywords: &["qw", "qwen", "qianwen"],
-        target: PresetTarget::Url("https://chat.qwen.ai/"),
-    },
-    Preset {
         id: "agent.workbuddy",
         name: "WorkBuddy AI",
         description: "Launch the installed WorkBuddy AI app and copy the query",
@@ -165,14 +137,5 @@ mod tests {
         assert_eq!(workbuddy.app_name(), Some("WorkBuddy AI"));
         let dsh = find_preset("dsh").unwrap();
         assert_eq!(dsh.app_name(), Some("DeepSeek Harness"));
-    }
-
-    #[test]
-    fn url_preset_copies_query_then_opens_site() {
-        let manifest = find_preset("ds").unwrap().manifest();
-        let command = manifest.command("open").unwrap();
-        assert_eq!(command.actions.len(), 2);
-        assert!(matches!(command.actions[0], ActionSpec::Copy { .. }));
-        assert!(matches!(command.actions[1], ActionSpec::OpenUrl { .. }));
     }
 }

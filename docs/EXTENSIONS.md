@@ -119,8 +119,9 @@ function upper(ctx) {
 
 设置 › Extensions 内置预设：
 
-- AI 网站：DeepSeek（`ds`）、ChatGPT（`gpt`）、Doubao（`db`）、Qwen（`qw`）
 - 本地 Agent：WorkBuddy AI（`wb`）、DeepSeek Harness（`dsh`）
+
+DeepSeek（`ds`）、ChatGPT（`gpt`）、Doubao（`db`）、Qwen（`qw`）等 AI 网站默认作为轻量级别名提供（设置 › Aliases 可编辑），不需要安装扩展。
 
 预设安装后是普通扩展，可以删除；本地 Agent 预设要求应用已被 Kestrel 扫描到。
 

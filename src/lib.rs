@@ -9,6 +9,7 @@ pub mod extensions;
 pub mod fileindex;
 pub mod fonts;
 pub mod fuzzy;
+pub mod i18n;
 pub mod icons;
 pub mod ipc;
 pub mod model;

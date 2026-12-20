@@ -8,10 +8,10 @@
 
 ## 亮点
 
-- **搜索与启动**：应用/文件搜索按相关度统一排序（文件名连续匹配优先，过滤松散子序列噪声；支持中文拼音首字母/全拼匹配、应用别名与真实图标）、AppImage 与便携软件目录扫描、后台增量文件索引、内联计算器/单位换算/日期/颜色/Base64/SHA-256、网页搜索、收藏与别名、动作菜单和快速预览。
-- **扩展引擎**：一个扩展可含多个命令；声明式动作或内嵌 QuickJS JavaScript；命令与参数支持搜索框内联虚影补全，`Tab` 接受/循环；脚本在权限约束下可使用受控文件读取、HTTP 请求和持久化存储。内置 DeepSeek、ChatGPT、豆包、千问、WorkBuddy AI、DeepSeek Harness（dsh）预设，也支持自定义和 AI 生成。
+- **搜索与启动**：应用/文件搜索按相关度统一排序（文件名连续匹配优先，过滤松散子序列噪声；支持中文拼音首字母/全拼匹配、应用别名与真实图标）、AppImage 与便携软件目录扫描、后台增量文件索引、内联计算器/单位换算/日期/颜色/Base64/SHA-256、可配置别名（默认包含 Google、DuckDuckGo、Wikipedia、GitHub、YouTube、DeepSeek、ChatGPT、豆包、Documents、Downloads 等示例）、收藏、动作菜单和快速预览。
+- **扩展引擎**：一个扩展可含多个命令；声明式动作或内嵌 QuickJS JavaScript；命令与参数支持搜索框内联虚影补全，`Tab` 接受/循环；脚本在权限约束下可使用受控文件读取、HTTP 请求和持久化存储。内置 WorkBuddy AI、DeepSeek Harness（dsh）等本地 Agent 预设，也支持自定义和 AI 生成；DeepSeek、ChatGPT 等 AI 网站通过更轻量的默认别名配置。
 - **原生桌面体验**：无边框浮层、紧凑搜索窗、深色/浅色主题与六种强调色、系统 UI/CJK 字体、圆角矢量图标；Linux（StatusNotifierItem）与 Windows（Win32 通知区域）托盘图标；Wayland XDG `GlobalShortcuts` portal 热键。
-- **隐私优先**：默认不记录剪贴板；没有遥测、账号或后台网络请求；只有用户主动触发的网页搜索和已授权扩展命令会访问外部资源。
+- **隐私优先**：默认不记录剪贴板；没有遥测、账号或后台网络请求；只有用户主动触发的别名/网页打开和已授权扩展命令会访问外部资源。
 - **轻量与单实例**：Rust + egui/glow，按需重绘，后台线程处理索引/脚本/剪贴板/IPC；`kestrel --show` 唤起已有实例，并提供 CLI 管理扩展、预设和诊断。
 - **无需 API Key**：Kestrel 不集成大模型 API；AI 快捷入口只复制问题并打开网页或启动本地 Agent，由外部产品处理登录和模型调用。
 
@@ -46,7 +46,7 @@ cargo build --release
 
 各平台安装包脚本位于 `scripts/`：`package-linux.sh`（`.tar.gz` 与 `.deb`）、`package-windows.ps1`（含 `install.ps1` 的 `.zip`）、`package-macos.sh`（`Kestrel.app` 的 `.tar.gz` 与 `.dmg`）。推送 `v*` 标签会触发 `.github/workflows/release.yml` 构建所有平台产物并发布到 GitHub Release；也可用 `scripts/publish-release.sh` 本地发布。详细步骤见 [打包与发布](docs/RELEASE.md)。
 
-首次运行默认全局热键为 `Alt+Space`（切换显示/置前/隐藏）。Windows、macOS 和 X11 使用系统热键注册；Linux Wayland 通过 XDG Desktop Portal 的 `GlobalShortcuts` 接口注册，桌面可能弹出确认对话框；不支持该 portal 时可把系统快捷键绑定到 `kestrel --show`。Linux 托盘图标需要 StatusNotifierItem 支持（GNOME 需安装并启用 AppIndicator/KStatusNotifierItem 扩展）。完整平台差异见 [平台支持矩阵](docs/PLATFORM.md)。
+首次运行默认全局热键为 `Alt+Space`（macOS 为 `Option+Space`，避免占用 Spotlight 的 `Cmd+Space`；切换显示/置前/隐藏）。Windows、macOS 和 X11 使用系统热键注册；Linux Wayland 通过 XDG Desktop Portal 的 `GlobalShortcuts` 接口注册，桌面可能弹出确认对话框；不支持该 portal 时可把系统快捷键绑定到 `kestrel --show`。Linux 托盘图标需要 StatusNotifierItem 支持（GNOME 需安装并启用 AppIndicator/KStatusNotifierItem 扩展）。完整平台差异见 [平台支持矩阵](docs/PLATFORM.md)。
 
 安装示例扩展与内置预设：
 
@@ -55,7 +55,6 @@ cargo build --release
 ./target/release/kestrel install-extension examples/extensions/text-tools --enabled
 
 # 内置预设（也可以在 设置 › Extensions 中一键添加）
-./target/release/kestrel install-preset deepseek
 ./target/release/kestrel install-preset workbuddy
 ./target/release/kestrel install-preset dsh
 ```
@@ -64,16 +63,16 @@ cargo build --release
 
 | 功能 | 使用方式 | 说明 |
 | --- | --- | --- |
-| 应用搜索 | 直接输入应用名 | Linux 读取 `.desktop` 并扫描 `.AppImage`/可执行便携应用，Windows 扫描开始菜单/任务栏/桌面/WindowsApps 与 `.lnk/.url/.exe` 并通过 Shell 提取图标，macOS 扫描 `.app`；可额外添加应用目录，支持本地化名称、可执行文件别名和中文拼音首字母匹配。 |
-| 文件搜索 | 直接输入，或 `open <名称>`、`find <名称>` | 后台索引可配置根目录/深度/数量上限；跳过隐藏目录、符号链接和常见构建目录；索引就绪后通过文件系统监听增量更新；支持中文文件名拼音首字母匹配。文件搜索范围内的 `.AppImage`（Linux）、`.exe`（Windows）和 `.app`（macOS）会以应用形式显示并可直接启动；`find` 仍只定位文件。 |
+| 应用搜索 | 直接输入应用名，或 `a <名称>` | Linux 读取 `.desktop` 并扫描 `.AppImage`/可执行便携应用，Windows 扫描开始菜单/任务栏/桌面/WindowsApps 与 `.lnk/.url/.exe` 并通过 Shell 提取图标，macOS 扫描 `.app`；可额外添加应用目录，支持本地化名称、可执行文件别名和中文拼音首字母匹配；`a <名称>` 只搜索应用程序。 |
+| 文件搜索 | 直接输入，或 `open <名称>`/`find <名称>`/`f <名称>`、`fm <名称>` | 后台索引可配置根目录/深度/数量上限；跳过隐藏目录、符号链接和常见构建目录；索引就绪后通过文件系统监听增量更新；支持中文文件名拼音首字母匹配。`f` 只搜文件，`fm` 只搜图片/音频/视频等媒体文件，`a <名称>` 只搜应用；`find` 只定位文件。文件搜索范围内的 `.AppImage`（Linux）、`.exe`（Windows）和 `.app`（macOS）会以应用形式显示并可直接启动；`find` 仍只定位文件。 |
 | 计算器与内联工具 | `2+3*4`、`10 km to mi`、`days until 2027-01-01`、`#ff8800`、`base64 encode hello`、`sha256 hello` | 递归下降解析器、单位换算、日期/Unix 时间戳、颜色、Base64、SHA-256；纯本地计算。语法见 [内联工具与补全](docs/TOOLS.md)。 |
 | 自动补全 | 输入小工具语法、别名关键字、扩展命令/参数前缀 | 搜索框内以淡色虚影 + 小 `Tab` 键帽显示，不占用结果列表；`Tab` 接受并在候选间循环。 |
-| 网页搜索 | `g`、`ddg`、`w`、`gh`、`yt` 后接查询 | 可在 `config.json` 中自定义；无本地结果时可选显示回退搜索。 |
-| 剪贴板历史 | `clip`（别名 `cb`、`clipboard`）或 `Ctrl+Shift+V` | 默认关闭，可保存文本/图片/文件列表，限制条数和保留天数；可选自动粘贴。详见 [剪贴板手册](docs/CLIPBOARD.md)。 |
-| 收藏、别名、动作菜单与预览 | `Ctrl+K` 动作菜单、`Ctrl+P` 预览 | 固定收藏、配置别名与 `{query}` 模板；动作菜单可打开/定位/复制/收藏/预览；预览有界读取文本、图片、目录和元数据。 |
+| 别名与快捷入口 | `g <查询>`、`ds`、`docs` 等 | 在 设置 › Aliases 中管理；默认提供 Google、DuckDuckGo、Wikipedia、GitHub、YouTube、DeepSeek、ChatGPT、豆包、Documents、Downloads 示例，支持 URL（`{query}` 编码）、路径、应用、复制文本、Shell、启动程序和扩展命令；旧配置中的 `web_searches` 会自动迁移为别名。 |
+| 剪贴板历史 | `clip`（别名 `cb`、`clipboard`） | 默认关闭，可保存文本/图片/文件列表，限制条数和保留天数；可选开启 `Auto-paste after copy`，选中条目复制后自动向先前应用发送粘贴快捷键。详见 [剪贴板手册](docs/CLIPBOARD.md)。 |
+| 收藏、别名、动作菜单与预览 | `Ctrl+K` 动作菜单、`Ctrl+P` 预览 | 收藏与别名在 设置 › Aliases 中管理；动作菜单可打开/定位/复制/收藏/预览；预览有界读取文本、图片、目录和元数据。 |
 | 系统命令与终端 | `lock`、`sleep`、`emptytrash`、`reindex`、`reload`、`quit`；`>` 打开终端、`> ping example.com` 运行命令 | 调用平台工具；`>` 命令使用外部终端（可自动检测或配置），命令结束后保留交互式 shell。 |
 | 扩展 | 输入扩展命令关键字 | 多命令、声明式动作或内嵌 JavaScript、`completions` 参数建议、权限校验、预设与 AI 生成；见 [扩展文档](docs/EXTENSIONS.md)。 |
-| 桌面集成 | `Esc`、`Alt+Space`、托盘图标、`kestrel --show` | 紧凑窗口、隐藏到托盘/任务栏、失去焦点隐藏、全局热键、随系统启动、主题/强调色/透明度；Windows 使用原生通知区域图标，Linux 使用 StatusNotifierItem。 |
+| 桌面集成 | `Esc`、`Alt+Space`、托盘图标、`kestrel --show` | 紧凑窗口、隐藏到托盘/任务栏、失去焦点隐藏、全局热键、随系统启动、主题/强调色/透明度、界面语言（English / 简体中文）；Windows 使用原生通知区域图标，Linux 使用 StatusNotifierItem。 |
 
 ### 便携应用与命令行
 
@@ -139,7 +138,6 @@ function upper(ctx) {
 | `Enter` | 打开 / 执行选中结果 |
 | `Alt+Enter`（macOS 为 `Option+Enter`） | 在文件管理器中定位 |
 | `Ctrl+Enter` / `Ctrl+C`（macOS 为 `Cmd`） | 复制选中结果（保持窗口打开） |
-| `Ctrl+Shift+V`（macOS 为 `Cmd+Shift+V`） | 打开剪贴板历史（搜索框填入起始关键字并列出历史） |
 | `Tab` | 接受搜索框内联补全；连续按在多个候选中循环，无补全时补全选中的扩展/命令结果为可执行文本 |
 | `Ctrl+,`（macOS 为 `Cmd+,`） | 打开设置 |
 | `Ctrl+K`（macOS 为 `Cmd+K`） | 打开选中结果的动作菜单（打开 / 定位 / 复制 / 收藏 / 预览） |

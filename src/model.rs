@@ -19,7 +19,7 @@ pub enum ItemKind {
 
 impl ItemKind {
     pub fn label(self) -> &'static str {
-        match self {
+        let label = match self {
             ItemKind::Application => "Application",
             ItemKind::File => "File",
             ItemKind::Folder => "Folder",
@@ -33,7 +33,8 @@ impl ItemKind {
             ItemKind::History => "History",
             ItemKind::Info => "Info",
             ItemKind::Error => "Error",
-        }
+        };
+        crate::i18n::tr(label)
     }
 }
 
@@ -47,6 +48,7 @@ pub struct LaunchSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Aliases,
     Appearance,
     Files,
     Clipboard,
@@ -55,8 +57,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::General,
+        SettingsTab::Aliases,
         SettingsTab::Appearance,
         SettingsTab::Files,
         SettingsTab::Clipboard,
@@ -65,19 +68,22 @@ impl SettingsTab {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        let label = match self {
             SettingsTab::General => "General",
+            SettingsTab::Aliases => "Aliases",
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Files => "Files",
             SettingsTab::Clipboard => "Clipboard",
             SettingsTab::Extensions => "Extensions",
             SettingsTab::About => "About",
-        }
+        };
+        crate::i18n::tr(label)
     }
 
     pub fn glyph(self) -> &'static str {
         match self {
             SettingsTab::General => "G",
+            SettingsTab::Aliases => "L",
             SettingsTab::Appearance => "A",
             SettingsTab::Files => "F",
             SettingsTab::Clipboard => "C",
@@ -96,19 +102,21 @@ pub enum SystemCommand {
 
 impl SystemCommand {
     pub fn title(self) -> &'static str {
-        match self {
+        let title = match self {
             SystemCommand::LockScreen => "Lock Screen",
             SystemCommand::Sleep => "Sleep",
             SystemCommand::EmptyTrash => "Empty Trash",
-        }
+        };
+        crate::i18n::tr(title)
     }
 
     pub fn subtitle(self) -> &'static str {
-        match self {
+        let subtitle = match self {
             SystemCommand::LockScreen => "Lock this session",
             SystemCommand::Sleep => "Put the computer to sleep",
             SystemCommand::EmptyTrash => "Permanently delete items in the trash",
-        }
+        };
+        crate::i18n::tr(subtitle)
     }
 }
 

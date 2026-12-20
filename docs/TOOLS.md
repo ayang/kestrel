@@ -66,7 +66,7 @@
 
 ### 别名（Alias）
 
-在 **设置 › General › Aliases & favorites** 中可增删改别名。别名将“关键字 + 可选参数”映射到一个目标动作：
+在 **设置 › Aliases** 中可增删改别名，默认提供 Google（`g`）、DuckDuckGo（`ddg`）、Wikipedia（`w`）、GitHub（`gh`）、YouTube（`yt`）、DeepSeek（`ds`）、ChatGPT（`gpt`）、豆包（`db`）、Documents（`docs`）和 Downloads（`dl`）等示例。别名将“关键字 + 可选参数”映射到一个目标动作，编辑时提供类型提示、重复/保留关键字/URL 校验与预览示例：
 
 - 路径（Path）
 - URL

@@ -98,6 +98,93 @@ fn prefer_xwayland_for_window() {
     std::env::remove_var("WAYLAND_DISPLAY");
 }
 
+/// winit's X11 backend opens XIM using `XMODIFIERS` verbatim and only falls
+/// back to `@im=local` (no input method) when that misses the running server.
+/// On XWayland sessions the desktop can expose a different XIM server name in
+/// the root `XIM_SERVERS` property, which would otherwise leave the launcher
+/// unable to type with the system input method.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn ensure_x11_input_method_environment() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    let current = std::env::var("XMODIFIERS").unwrap_or_default();
+    let servers = x11_xim_servers();
+    if let Some(modifier) = choose_x11_xim_modifier(&current, &servers) {
+        std::env::set_var("XMODIFIERS", modifier);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn xim_modifier_name(current: &str) -> Option<&str> {
+    current
+        .split('@')
+        .filter_map(|part| part.strip_prefix("im="))
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn choose_x11_xim_modifier(current: &str, servers: &[String]) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    let name = xim_modifier_name(current);
+    if matches!(name, Some("none") | Some("local")) {
+        return None;
+    }
+    if name.is_some_and(|name| servers.iter().any(|server| server == name)) {
+        return None;
+    }
+    servers.first().map(|server| format!("@im={server}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn x11_xim_servers() -> Vec<String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+    let Ok((connection, screen_num)) = x11rb::connect(None) else {
+        return Vec::new();
+    };
+    let Some(screen) = connection.setup().roots.get(screen_num) else {
+        return Vec::new();
+    };
+    let root = screen.root;
+    let Ok(cookie) = connection.intern_atom(false, b"XIM_SERVERS") else {
+        return Vec::new();
+    };
+    let Ok(reply) = cookie.reply() else {
+        return Vec::new();
+    };
+    let Ok(property) = connection.get_property(false, root, reply.atom, AtomEnum::ATOM, 0, 16)
+    else {
+        return Vec::new();
+    };
+    let Ok(reply) = property.reply() else {
+        return Vec::new();
+    };
+    let atoms: Vec<u32> = reply
+        .value32()
+        .map(|values| values.collect())
+        .unwrap_or_default();
+    let mut servers = Vec::new();
+    for atom in atoms {
+        let Ok(cookie) = connection.get_atom_name(atom) else {
+            continue;
+        };
+        let Ok(reply) = cookie.reply() else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&reply.name);
+        let name = name.strip_prefix("@server=").unwrap_or(&name).trim();
+        if !name.is_empty() && !servers.iter().any(|existing| existing == name) {
+            servers.push(name.to_string());
+        }
+    }
+    servers
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(all(windows, not(debug_assertions)))]
@@ -121,6 +208,9 @@ fn main() {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     prefer_xwayland_for_window();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    ensure_x11_input_method_environment();
 
     #[cfg(all(unix, not(target_os = "macos")))]
     if kestrel::platform::hotkey::wayland_session_active() {
@@ -170,5 +260,32 @@ fn main() {
     if let Err(error) = result {
         eprintln!("kestrel: could not start the graphical interface: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_xim_modifier_uses_advertised_server() {
+        let servers = vec!["ibus".to_string()];
+        assert_eq!(
+            choose_x11_xim_modifier("@im=fcitx5", &servers),
+            Some("@im=ibus".to_string())
+        );
+        assert_eq!(
+            choose_x11_xim_modifier("", &servers),
+            Some("@im=ibus".to_string())
+        );
+    }
+
+    #[test]
+    fn matching_or_explicit_local_xim_modifier_is_left_alone() {
+        let servers = vec!["ibus".to_string()];
+        assert_eq!(choose_x11_xim_modifier("@im=ibus", &servers), None);
+        assert_eq!(choose_x11_xim_modifier("@im=local", &servers), None);
+        assert_eq!(choose_x11_xim_modifier("@im=none", &servers), None);
+        assert_eq!(choose_x11_xim_modifier("@im=fcitx5", &[]), None);
     }
 }
