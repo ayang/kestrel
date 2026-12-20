@@ -39,8 +39,11 @@ impl UsageStore {
         entry.last_used = now_unix();
     }
 
-    /// Ranking bonus for a result. Small enough that a strong fuzzy match still
-    /// wins, large enough that frequently used apps rise to the top.
+    /// Ranking bonus for a result. Kept modest so a frequent weak match does
+    /// not outrank a strong relevance match, while still breaking near-ties in
+    /// favour of things the user actually launches. Frequency decays with a
+    /// 60-day half-life (frecency): daily use stays high, long-unused launch
+    /// history fades instead of dominating forever.
     pub fn boost(&self, id: &str) -> f32 {
         let Some(entry) = self.entries.get(id) else {
             return 0.0;
@@ -48,16 +51,18 @@ impl UsageStore {
         if entry.count == 0 {
             return 0.0;
         }
-        let frequency = ((entry.count as f32) + 1.0).ln() * 1.7;
         let age = now_unix().saturating_sub(entry.last_used);
+        let age_days = age as f32 / 86_400.0;
+        let freshness = 1.0 / (1.0 + age_days / 60.0);
+        let frequency = ((((entry.count as f32) + 1.0).ln() * 0.6) * freshness).min(2.4);
         let recency = if age < 300 {
-            2.0
+            0.8
         } else if age < 3_600 {
-            1.2
+            0.45
         } else if age < 86_400 {
-            0.6
+            0.2
         } else if age < 604_800 {
-            0.25
+            0.08
         } else {
             0.0
         };
@@ -103,6 +108,28 @@ mod tests {
             store.record("x");
         }
         assert!(store.boost("x") > one);
+    }
+
+    #[test]
+    fn stale_usage_decays() {
+        let mut store = UsageStore::default();
+        let now = now_unix();
+        store.entries.insert(
+            "fresh".into(),
+            UsageEntry {
+                count: 50,
+                last_used: now,
+            },
+        );
+        store.entries.insert(
+            "stale".into(),
+            UsageEntry {
+                count: 50,
+                last_used: now.saturating_sub(365 * 86_400),
+            },
+        );
+        assert!(store.boost("fresh") > store.boost("stale"));
+        assert!(store.boost("stale") < 1.0);
     }
 
     #[test]

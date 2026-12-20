@@ -42,6 +42,46 @@ pub fn initials_lower(text: &str) -> String {
     out
 }
 
+fn flush_pinyin_run(out: &mut String, initials: &mut String, full: &mut String) {
+    if initials.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(initials);
+    if !full.is_empty() {
+        out.push(' ');
+        out.push_str(full);
+    }
+    initials.clear();
+    full.clear();
+}
+
+/// Return ASCII search tokens for every run of Han characters: both the pinyin
+/// initials (`微信` → `wx`) and the full pinyin (`weixin`). ASCII text is
+/// ignored because names, aliases and keywords are scored separately.
+pub fn search_terms_lower(text: &str) -> String {
+    let mut out = String::new();
+    let mut initials = String::new();
+    let mut full = String::new();
+    for ch in text.chars() {
+        if let Some(pinyin) = ch.to_pinyin() {
+            let plain = pinyin.plain();
+            if let Some(initial) = plain.chars().next() {
+                initials.push(initial.to_ascii_lowercase());
+            }
+            for syllable in plain.chars() {
+                full.push(syllable.to_ascii_lowercase());
+            }
+        } else {
+            flush_pinyin_run(&mut out, &mut initials, &mut full);
+        }
+    }
+    flush_pinyin_run(&mut out, &mut initials, &mut full);
+    out
+}
+
 /// Whether `text` contains at least one character that folds to a pinyin
 /// initial. Callers use this to avoid an extra fuzzy pass for pure-ASCII names.
 pub fn has_pinyin(text: &str) -> bool {
@@ -66,5 +106,15 @@ mod tests {
         assert!(has_pinyin("微信"));
         assert!(has_pinyin("WeChat 微信"));
         assert!(!has_pinyin("Google Chrome"));
+    }
+
+    #[test]
+    fn search_terms_include_initials_and_full_pinyin() {
+        assert_eq!(search_terms_lower("微信"), "wx weixin");
+        assert_eq!(search_terms_lower("WeChat 微信"), "wx weixin");
+        let terms = search_terms_lower("腾讯会议");
+        assert!(terms.contains("txhy"), "{terms}");
+        assert!(terms.contains("tengxunhuiyi"), "{terms}");
+        assert_eq!(search_terms_lower("Google Chrome"), "");
     }
 }

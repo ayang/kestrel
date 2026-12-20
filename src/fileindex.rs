@@ -15,7 +15,7 @@ use crate::fuzzy;
 use crate::platform::paths;
 use crate::util::{atomic_write, expand_tilde};
 
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -192,7 +192,7 @@ fn make_entry(
     modified: u64,
 ) -> FileEntry {
     FileEntry {
-        pinyin_lower: crate::pinyin::initials_lower(name_lower),
+        pinyin_lower: crate::pinyin::search_terms_lower(name_lower),
         path,
         name_lower: name_lower.to_string(),
         rel_lower,
@@ -563,7 +563,13 @@ impl FileIndex {
         if query_lower.trim().is_empty() || limit == 0 {
             return Vec::new();
         }
+        // A match in the file name is far more relevant than one that only
+        // appears in the directory part of the path.
+        const REL_PATH_WEIGHT: f32 = 0.6;
+        const PINYIN_WEIGHT: f32 = 0.85;
+        const DIR_BONUS: f32 = 0.1;
         let query = query_lower.trim();
+        let strong_floor = fuzzy::strong_minimum_score(query);
         let mut scratch = fuzzy::Scratch::default();
         let mut matches: Vec<(f32, &FileEntry)> = Vec::new();
         for entry in &self.entries {
@@ -578,31 +584,39 @@ impl FileIndex {
                 continue;
             }
             let name_score = if name_candidate {
-                scratch.score_terms(query, &entry.name_lower)
+                scratch
+                    .score_terms(query, &entry.name_lower)
+                    .filter(|score| *score >= strong_floor)
             } else {
                 None
             };
             let rel_score = if rel_candidate {
-                scratch.score_terms(query, &entry.rel_lower)
+                scratch
+                    .score_terms(query, &entry.rel_lower)
+                    .filter(|score| *score >= strong_floor)
+                    .map(|score| score * REL_PATH_WEIGHT)
             } else {
                 None
             };
             let pinyin_score = if pinyin_candidate {
                 scratch
                     .score_terms(query, &entry.pinyin_lower)
-                    .map(|score| score * 0.92)
+                    .filter(|score| *score >= strong_floor)
+                    .map(|score| score * PINYIN_WEIGHT)
             } else {
                 None
             };
             let score = match (name_score, rel_score, pinyin_score) {
-                (Some(name), Some(rel), _) => (name + 1.5).max(rel * 0.75),
-                (Some(name), None, _) => name + 1.5,
-                (None, Some(rel), Some(pinyin)) => (rel * 0.75).max(pinyin + 1.35),
-                (None, Some(rel), None) => rel * 0.75,
-                (None, None, Some(pinyin)) => pinyin + 1.35,
+                (Some(name), Some(rel), Some(pinyin)) => name.max(rel).max(pinyin),
+                (Some(name), Some(rel), None) => name.max(rel),
+                (Some(name), None, Some(pinyin)) => name.max(pinyin),
+                (Some(name), None, None) => name,
+                (None, Some(rel), Some(pinyin)) => rel.max(pinyin),
+                (None, Some(rel), None) => rel,
+                (None, None, Some(pinyin)) => pinyin,
                 (None, None, None) => continue,
             };
-            matches.push((score + if entry.is_dir { 0.1 } else { 0.0 }, entry));
+            matches.push((score + if entry.is_dir { DIR_BONUS } else { 0.0 }, entry));
         }
         fn compare(
             (score_a, entry_a): &(f32, &FileEntry),
@@ -666,7 +680,7 @@ impl FileIndex {
                     entry.r
                 };
                 let pinyin_lower = if entry.y.is_empty() {
-                    crate::pinyin::initials_lower(&name_lower)
+                    crate::pinyin::search_terms_lower(&name_lower)
                 } else {
                     entry.y
                 };
@@ -774,6 +788,62 @@ mod tests {
     }
 
     #[test]
+    fn filename_contiguous_match_ranks_above_path_scatter() {
+        let entry = |path: &str, name: &str, rel: &str| FileEntry {
+            path: PathBuf::from(path),
+            name_lower: name.into(),
+            rel_lower: rel.into(),
+            pinyin_lower: String::new(),
+            is_dir: false,
+            size: 1,
+            modified: 0,
+        };
+        let index = FileIndex {
+            entries: vec![
+                entry(
+                    "/home/user/pictures/drafts/final.txt",
+                    "final.txt",
+                    "pictures/drafts/final.txt",
+                ),
+                entry(
+                    "/home/user/Downloads/report.pdf",
+                    "report.pdf",
+                    "downloads/report.pdf",
+                ),
+                entry("/home/user/notes.pdf", "notes.pdf", "notes.pdf"),
+                // Letters scattered inside a path word should not match at all.
+                entry("/home/user/xapxdxfx.txt", "xapxdxfx.txt", "xapxdxfx.txt"),
+            ],
+            truncated: false,
+            ready: true,
+        };
+        let hits = index.search("pdf", 10);
+        assert_eq!(
+            hits.first().map(|(_, entry)| entry.path.as_path()),
+            Some(Path::new("/home/user/notes.pdf"))
+        );
+        let report = hits
+            .iter()
+            .position(|(_, entry)| entry.path.ends_with("report.pdf"))
+            .expect("contiguous pdf in file name should match");
+        if let Some(path_only) = hits
+            .iter()
+            .position(|(_, entry)| entry.path.ends_with("final.txt"))
+        {
+            assert!(
+                report < path_only,
+                "file name match must rank above path-only match"
+            );
+        }
+        assert!(
+            !hits
+                .iter()
+                .any(|(_, entry)| entry.path.ends_with("xapxdxfx.txt")),
+            "scattered in-word letters should be rejected"
+        );
+    }
+
+    #[test]
     fn entry_cap_is_enforced() {
         let root = temp_dir("cap");
         for index in 0..20 {
@@ -855,6 +925,13 @@ mod tests {
             .search("wx", 10)
             .iter()
             .any(|(_, entry)| entry.path.ends_with("微信.txt")));
+        assert!(
+            index
+                .search("weixin", 10)
+                .iter()
+                .any(|(_, entry)| entry.path.ends_with("微信.txt")),
+            "full pinyin should also find Chinese file names"
+        );
 
         fs::write(root.join("second.txt"), "y").unwrap();
         let update = collect_updates(&config, &[root.join("second.txt")]);

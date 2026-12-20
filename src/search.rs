@@ -189,7 +189,13 @@ pub fn search_files_for_query(
         return FileSearchOutcome::Append(Vec::new());
     }
     let query_lower = trimmed.to_lowercase();
-    FileSearchOutcome::Append(normal_file_items(&query_lower, config, files, usage, 14))
+    FileSearchOutcome::Append(normal_file_items(
+        &query_lower,
+        config,
+        files,
+        usage,
+        config.max_results,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,7 +267,7 @@ fn compose_core_search(
         Some((items, ready)) => (items.to_vec(), ready),
         None => match files {
             Some(files) if files.ready => (
-                normal_file_items(&query_lower, config, files, usage, 14),
+                normal_file_items(&query_lower, config, files, usage, config.max_results),
                 true,
             ),
             _ => (Vec::new(), false),
@@ -878,8 +884,62 @@ fn app_item(app: &AppEntry, config: &Config, usage: &UsageStore, base_score: f32
 const TIER_CALCULATION: u8 = 0;
 const TIER_COMMAND: u8 = 1;
 const TIER_FAVORITE: u8 = 2;
-const TIER_APPLICATION: u8 = 3;
-const TIER_FILE: u8 = 4;
+const TIER_NORMAL: u8 = 3;
+
+/// Applications and files share one relevance ranking; applications get a
+/// meaningful additive preference so a relevant app beats a similarly named
+/// file without letting path/description coincidences win.
+const APP_KIND_PREFERENCE: f32 = 1.8;
+/// App display-name matches are the strongest signal.
+const APP_NAME_WEIGHT: f32 = 1.15;
+/// Alternate display names (localized names, default English names) are the
+/// next strongest signal.
+const APP_ALIAS_WEIGHT: f32 = 1.05;
+/// Explicit keywords and generic category names (`Keywords`, `GenericName`).
+const APP_KEYWORD_WEIGHT: f32 = 0.9;
+/// Pinyin initials are the primary way to find Chinese app names by keyboard.
+const APP_PINYIN_WEIGHT: f32 = 1.05;
+/// Comments/descriptions are weaker evidence than names or keywords.
+const APP_DESCRIPTION_WEIGHT: f32 = 0.4;
+/// Path-derived text (desktop file id, executable stem, parent folder) must
+/// stay low so path coincidences do not outrank matching file names.
+const APP_PATH_WEIGHT: f32 = 0.2;
+
+/// Score a query term against individual whitespace-separated metadata tokens.
+/// Matching inside a token keeps contiguous keywords strong while preventing
+/// unrelated translated words or description words from chaining into an
+/// accidental subsequence match.
+fn best_token_score(
+    scratch: &mut fuzzy::Scratch,
+    query_term: &str,
+    haystack_lower: &str,
+) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for token in haystack_lower.split_whitespace() {
+        if token.len() < query_term.len() {
+            continue;
+        }
+        let Some(score) = scratch.score_terms(query_term, token) else {
+            continue;
+        };
+        best = Some(best.map_or(score, |current: f32| current.max(score)));
+    }
+    best
+}
+
+fn score_metadata_terms(
+    scratch: &mut fuzzy::Scratch,
+    query_lower: &str,
+    haystack_lower: &str,
+) -> Option<f32> {
+    let mut terms = query_lower.split_whitespace();
+    let first = terms.next()?;
+    let mut total = best_token_score(scratch, first, haystack_lower)?;
+    for term in terms {
+        total += best_token_score(scratch, term, haystack_lower)?;
+    }
+    Some(total)
+}
 
 fn normal_results(
     query: &str,
@@ -930,26 +990,49 @@ fn normal_results(
     }
 
     // Applications.
+    let strong_floor = fuzzy::strong_minimum_score(&query_lower);
+    // Metadata (comments, path-derived names) is noisier than the display
+    // name or explicit aliases, so require a clearly contiguous match.
+    let metadata_floor = strong_floor * 1.25;
     let mut app_hits: Vec<(f32, &AppEntry)> = Vec::new();
     for app in apps {
-        let name_score = fuzzy_scratch.score_terms(&query_lower, &app.name_lower);
-        let all_score = fuzzy_scratch.score_terms(&query_lower, &app.search_lower);
+        let name_score = fuzzy_scratch
+            .score_terms(&query_lower, &app.name_lower)
+            .filter(|score| *score >= strong_floor)
+            .map(|score| score * APP_NAME_WEIGHT);
+        let alias_score = score_metadata_terms(&mut fuzzy_scratch, &query_lower, &app.alias_lower)
+            .filter(|score| *score >= strong_floor)
+            .map(|score| score * APP_ALIAS_WEIGHT);
+        let keyword_score =
+            score_metadata_terms(&mut fuzzy_scratch, &query_lower, &app.keyword_lower)
+                .filter(|score| *score >= strong_floor)
+                .map(|score| score * APP_KEYWORD_WEIGHT);
         let pinyin_score = if query_lower.is_ascii() && !app.pinyin_lower.is_empty() {
-            fuzzy_scratch
-                .score_terms(&query_lower, &app.pinyin_lower)
-                .map(|score| score * 0.9)
+            score_metadata_terms(&mut fuzzy_scratch, &query_lower, &app.pinyin_lower)
+                .filter(|score| *score >= strong_floor)
+                .map(|score| score * APP_PINYIN_WEIGHT)
         } else {
             None
         };
-        let score = match (name_score, all_score, pinyin_score) {
-            (Some(name), Some(all), Some(pinyin)) => name.max(all * 0.85).max(pinyin),
-            (Some(name), Some(all), None) => name.max(all * 0.85),
-            (Some(name), None, Some(pinyin)) => name.max(pinyin),
-            (Some(name), None, None) => name,
-            (None, Some(all), Some(pinyin)) => (all * 0.85).max(pinyin),
-            (None, Some(all), None) => all * 0.85,
-            (None, None, Some(pinyin)) => pinyin,
-            (None, None, None) => continue,
+        let description_score =
+            score_metadata_terms(&mut fuzzy_scratch, &query_lower, &app.description_lower)
+                .filter(|score| *score >= metadata_floor)
+                .map(|score| score * APP_DESCRIPTION_WEIGHT);
+        let path_score = score_metadata_terms(&mut fuzzy_scratch, &query_lower, &app.path_lower)
+            .filter(|score| *score >= metadata_floor)
+            .map(|score| score * APP_PATH_WEIGHT);
+        let Some(score) = [
+            name_score,
+            alias_score,
+            keyword_score,
+            pinyin_score,
+            description_score,
+            path_score,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f32::max) else {
+            continue;
         };
         app_hits.push((score, app));
     }
@@ -960,19 +1043,13 @@ fn normal_results(
             .then_with(|| app_a.name_lower.cmp(&app_b.name_lower))
     });
     for (score, app) in app_hits.into_iter().take(30) {
-        let boost = if config.usage_ranking {
-            usage.boost(&app.id)
-        } else {
-            0.0
-        };
-        let mut item = app_item(app, config, usage, score + boost);
-        item.score = score + boost;
-        ranked.push((TIER_APPLICATION, item));
+        let item = app_item(app, config, usage, score + APP_KIND_PREFERENCE);
+        ranked.push((TIER_NORMAL, item));
     }
 
     // Files, already searched/scored by the index (possibly on a worker).
     for item in file_items {
-        ranked.push((TIER_FILE, item.clone()));
+        ranked.push((TIER_NORMAL, item.clone()));
     }
 
     ranked.sort_by(|(tier_a, a), (tier_b, b)| {
@@ -1038,8 +1115,7 @@ fn normal_file_items(
         .search(query_lower, limit)
         .into_iter()
         .map(|(score, entry)| {
-            let base_score = score * 0.92 - 0.4;
-            if let Some(mut item) = file_app_item(entry, base_score) {
+            if let Some(mut item) = file_app_item(entry, score) {
                 if config.usage_ranking {
                     item.score += usage.boost(&item.id);
                 }
@@ -1066,7 +1142,7 @@ fn normal_file_items(
             )
             .with_path(entry.path.clone())
             .with_copy_text(entry.path.display().to_string());
-            item.score = base_score;
+            item.score = score;
             if config.usage_ranking {
                 item.score += usage.boost(&item.id);
             }
@@ -1514,8 +1590,11 @@ mod tests {
             id: format!("app:{name}"),
             name: name.into(),
             name_lower: name.to_lowercase(),
-            search_lower: format!("{} {}", name.to_lowercase(), name.to_lowercase()),
-            pinyin_lower: crate::pinyin::initials_lower(name),
+            alias_lower: String::new(),
+            keyword_lower: String::new(),
+            description_lower: String::new(),
+            path_lower: String::new(),
+            pinyin_lower: crate::pinyin::search_terms_lower(name),
             path: PathBuf::from(format!("/Applications/{name}.app")),
             launch: None,
             keywords: String::new(),
@@ -1599,6 +1678,251 @@ mod tests {
         assert_eq!(result.items[0].kind, ItemKind::Application);
         assert_eq!(result.items[0].title, "Notes");
         assert!(result.items.iter().any(|item| item.kind == ItemKind::File));
+    }
+
+    #[test]
+    fn relevant_files_outrank_noisy_app_metadata() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let noisy = AppEntry {
+            id: "app:qtcreator".into(),
+            name: "Qt Creator".into(),
+            name_lower: "qt creator".into(),
+            alias_lower: "qt creator org.qt-project.qtcreator".into(),
+            keyword_lower: "qt creator org.qt-project.qtcreator".into(),
+            description_lower:
+                "qt creator org.qt-project.qtcreator the ide of choice for qt development. qtcreator"
+                    .into(),
+            path_lower: "org.qt-project.qtcreator qtcreator".into(),
+            pinyin_lower: String::new(),
+            path: PathBuf::from("/usr/share/applications/org.qt-project.qtcreator.desktop"),
+            launch: None,
+            keywords: String::new(),
+            icon_path: None,
+        };
+        let viewer = AppEntry {
+            id: "app:viewer".into(),
+            name: "Document Viewer".into(),
+            name_lower: "document viewer".into(),
+            alias_lower: String::new(),
+            keyword_lower: String::new(),
+            description_lower: "document viewer view pdf documents".into(),
+            path_lower: "org.gnome.papers papers".into(),
+            pinyin_lower: String::new(),
+            path: PathBuf::from("/usr/share/applications/viewer.desktop"),
+            launch: None,
+            keywords: String::new(),
+            icon_path: None,
+        };
+        let files = FileIndex {
+            entries: vec![
+                FileEntry {
+                    path: PathBuf::from("/home/user/Downloads/report.pdf"),
+                    name_lower: "report.pdf".into(),
+                    rel_lower: "downloads/report.pdf".into(),
+                    pinyin_lower: String::new(),
+                    is_dir: false,
+                    size: 10,
+                    modified: 0,
+                },
+                FileEntry {
+                    path: PathBuf::from("/home/user/pictures/drafts/final.txt"),
+                    name_lower: "final.txt".into(),
+                    rel_lower: "pictures/drafts/final.txt".into(),
+                    pinyin_lower: String::new(),
+                    is_dir: false,
+                    size: 10,
+                    modified: 0,
+                },
+            ],
+            truncated: false,
+            ready: true,
+        };
+        let result = core_search(
+            "pdf",
+            &config,
+            &[noisy, viewer],
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "report.pdf");
+        assert_eq!(result.items[0].kind, ItemKind::File);
+        assert!(
+            result.items.iter().all(|item| item.title != "Qt Creator"),
+            "unrelated app metadata must not be recommended: {:?}",
+            result
+                .items
+                .iter()
+                .map(|item| &item.title)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .any(|item| item.title == "Document Viewer"),
+            "a real pdf keyword match should still be included"
+        );
+    }
+
+    #[test]
+    fn app_name_alias_and_path_weights_are_separate() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let path_only = AppEntry {
+            id: "app:path".into(),
+            name: "Tool".into(),
+            name_lower: "tool".into(),
+            alias_lower: String::new(),
+            keyword_lower: String::new(),
+            description_lower: String::new(),
+            path_lower: "masterpdfeditor5".into(),
+            pinyin_lower: String::new(),
+            path: PathBuf::from("/usr/share/applications/masterpdfeditor5.desktop"),
+            launch: None,
+            keywords: String::new(),
+            icon_path: None,
+        };
+        let alias_app = AppEntry {
+            id: "app:alias".into(),
+            name: "Doc Tool".into(),
+            name_lower: "doc tool".into(),
+            alias_lower: "pdf helper".into(),
+            keyword_lower: String::new(),
+            description_lower: String::new(),
+            path_lower: String::new(),
+            pinyin_lower: String::new(),
+            path: PathBuf::from("/usr/share/applications/doctool.desktop"),
+            launch: None,
+            keywords: String::new(),
+            icon_path: None,
+        };
+        let files = FileIndex {
+            entries: vec![FileEntry {
+                path: PathBuf::from("/home/user/Downloads/report.pdf"),
+                name_lower: "report.pdf".into(),
+                rel_lower: "downloads/report.pdf".into(),
+                pinyin_lower: String::new(),
+                is_dir: false,
+                size: 10,
+                modified: 0,
+            }],
+            truncated: false,
+            ready: true,
+        };
+        let result = core_search(
+            "pdf",
+            &config,
+            &[path_only, alias_app],
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        let titles: Vec<&str> = result
+            .items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect();
+        assert_eq!(titles[0], "Doc Tool", "alias match should rank first");
+        assert_eq!(
+            titles[1], "report.pdf",
+            "file name should beat path-only app"
+        );
+        let path_pos = titles
+            .iter()
+            .position(|title| *title == "Tool")
+            .expect("path-only match may still appear lower down");
+        assert!(
+            path_pos > 1,
+            "path-only app must rank below the file: {titles:?}"
+        );
+    }
+
+    #[test]
+    fn alternate_name_and_pinyin_match_beat_files() {
+        let config = Config::default();
+        let usage = UsageStore::default();
+        let wechat = AppEntry {
+            id: "app:wechat".into(),
+            name: "微信".into(),
+            name_lower: "微信".into(),
+            alias_lower: "wechat".into(),
+            keyword_lower: String::new(),
+            description_lower: "wechat desktop".into(),
+            path_lower: "wechat".into(),
+            pinyin_lower: "wx".into(),
+            path: PathBuf::from("/usr/share/applications/wechat.desktop"),
+            launch: None,
+            keywords: String::new(),
+            icon_path: None,
+        };
+        let files = FileIndex {
+            entries: vec![
+                FileEntry {
+                    path: PathBuf::from("/home/user/wechat"),
+                    name_lower: "wechat".into(),
+                    rel_lower: "wechat".into(),
+                    pinyin_lower: String::new(),
+                    is_dir: true,
+                    size: 0,
+                    modified: 0,
+                },
+                FileEntry {
+                    path: PathBuf::from("/home/user/wechat.txt"),
+                    name_lower: "wechat.txt".into(),
+                    rel_lower: "wechat.txt".into(),
+                    pinyin_lower: String::new(),
+                    is_dir: false,
+                    size: 10,
+                    modified: 0,
+                },
+                FileEntry {
+                    path: PathBuf::from("/home/user/wx.txt"),
+                    name_lower: "wx.txt".into(),
+                    rel_lower: "wx.txt".into(),
+                    pinyin_lower: String::new(),
+                    is_dir: false,
+                    size: 10,
+                    modified: 0,
+                },
+            ],
+            truncated: false,
+            ready: true,
+        };
+        let result = core_search(
+            "wechat",
+            &config,
+            std::slice::from_ref(&wechat),
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "微信");
+        assert_eq!(result.items[0].kind, ItemKind::Application);
+        assert!(
+            result
+                .items
+                .iter()
+                .skip(1)
+                .any(|item| item.title == "wechat"),
+            "matching file should still be listed below the app"
+        );
+
+        let result = core_search(
+            "wx",
+            &config,
+            std::slice::from_ref(&wechat),
+            &files,
+            &usage,
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert_eq!(result.items[0].title, "微信");
+        assert_eq!(result.items[0].kind, ItemKind::Application);
     }
 
     #[test]
@@ -2174,6 +2498,43 @@ mod tests {
     }
 
     #[test]
+    fn pinyin_finds_system_apps_with_english_names() {
+        let config = Config::default();
+        let calculator = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Calculator\nExec=gnome-calculator\n",
+            std::path::Path::new("/usr/share/applications/org.gnome.Calculator.desktop"),
+        )
+        .expect("calculator desktop entry should parse");
+        let calendar = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Calendar\nExec=gnome-calendar\n",
+            std::path::Path::new("/usr/share/applications/org.gnome.Calendar.desktop"),
+        )
+        .expect("calendar desktop entry should parse");
+        let apps = vec![calculator, calendar];
+        for (query, expected) in [
+            ("jisuanqi", "Calculator"),
+            ("jsq", "Calculator"),
+            ("rili", "Calendar"),
+            ("rl", "Calendar"),
+        ] {
+            let result = core_search(
+                query,
+                &config,
+                &apps,
+                &FileIndex::default(),
+                &UsageStore::default(),
+                &ClipboardHistory::default(),
+                &[],
+            );
+            assert_eq!(
+                result.items.first().map(|item| item.title.as_str()),
+                Some(expected),
+                "query {query} should find {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn pinyin_initials_match_chinese_apps_and_files() {
         let config = Config::default();
         let apps = vec![app("微信")];
@@ -2198,6 +2559,19 @@ mod tests {
                 .map(|item| &item.title)
                 .collect::<Vec<_>>()
         );
+        let result = core_search(
+            "weixin",
+            &config,
+            &apps,
+            &FileIndex::default(),
+            &UsageStore::default(),
+            &ClipboardHistory::default(),
+            &[],
+        );
+        assert!(result
+            .items
+            .iter()
+            .any(|item| item.kind == ItemKind::Application && item.title == "微信"));
         let files = FileIndex {
             entries: vec![FileEntry {
                 path: PathBuf::from("/home/user/微信.txt"),

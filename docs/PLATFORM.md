@@ -6,7 +6,7 @@
 | --- | --- |
 | Linux x86_64 | 在本环境构建；X11/Xvfb + 软件 Mesa 下实际启动 GUI，用真实键盘/鼠标事件验证了搜索、扩展、Enter 动作、剪贴板历史、IPC 唤起、设置页和明暗主题切换。另验证了窗口图标属性、最小化后的焦点恢复、Wayland `GlobalShortcuts` portal 客户端的绑定/激活/重新绑定（使用本地 mock portal），以及托盘服务向 mock StatusNotifierWatcher 注册。热键切换判定和托盘图标渲染色值由单元测试覆盖。 |
 | macOS | 代码路径与平台依赖已实现（`open`、`arboard`、`global-hotkey`、系统命令 cfg），未在 macOS 主机上编译/运行；CI 矩阵已配置。 |
-| Windows | 在本机 Windows 桌面会话编译并运行了 release exe（GUI 子系统，无控制台窗口）。用真实键盘/鼠标事件验证了通知区域托盘图标可见且已向 Explorer 注册、左键点击切换显示/隐藏、右键菜单退出、窗口/任务栏图标、`Alt+Space` 全局热键的最小化/恢复/置前，以及 `kestrel --show` 唤起已最小化实例；CLI 子命令在终端和重定向下输出正常。另在真实 GUI 中验证了应用搜索优先于文件、应用显示从 Shell 提取的独立图标、桌面 `.lnk` 不再作为文件重复列出、系统命令模糊匹配优先展示、从搜索结果启动 Notepad，以及空查询紧凑窗口、输入展开/清空回缩、右侧设置按钮、托盘设置菜单和失去焦点隐藏开关。其余 Windows 代码路径（Explorer 定位、PowerShell 回收站、Win32 锁屏/睡眠）已编译，未逐项做真机交互验证。 |
+| Windows | 在本机 Windows 桌面会话编译并运行了 release exe（GUI 子系统，无控制台窗口）。用真实键盘/鼠标事件验证了通知区域托盘图标可见且已向 Explorer 注册、左键点击切换显示/隐藏、右键菜单退出、窗口/任务栏图标、`Alt+Space` 全局热键的最小化/恢复/置前，以及 `kestrel --show` 唤起已最小化实例；CLI 子命令在终端和重定向下输出正常。另在真实 GUI 中验证了应用/文件按相关度排序、应用显示从 Shell 提取的独立图标、桌面 `.lnk` 不再作为文件重复列出、系统命令模糊匹配优先展示、从搜索结果启动 Notepad，以及空查询紧凑窗口、输入展开/清空回缩、右侧设置按钮、托盘设置菜单和失去焦点隐藏开关。其余 Windows 代码路径（Explorer 定位、PowerShell 回收站、Win32 锁屏/睡眠）已编译，未逐项做真机交互验证。 |
 
 Linux 的 Wayland 路径没有在真实 GNOME/KDE 会话中完成人工确认：headless GNOME 50 能发现 portal 与其 GlobalShortcuts 后端，但绑定会等待系统对话框输入；因此用 `tests/portal_probe.rs` 配合本地 D-Bus mock portal 验证了 host app 注册、CreateSession、BindShortcuts、Activated（含 activation token 解析）与重新绑定流程。另外在真实 xdg-desktop-portal 1.21 上验证了 host Registry 行为：缺少 `dev.kestrel.Kestrel.desktop` 时 `Registry.Register` 返回 `App info not found`，在用户 XDG 数据目录写入隐藏条目后注册成功；生成的条目可被 `GDesktopAppInfo` 解析，GTK 4 图标主题能按 `dev.kestrel.Kestrel` 找到写入的图标。本环境中的 headless GNOME 窗口在 Wayland 初始化阶段挂起，Kestrel 的 GUI 没能在真实 Wayland 合成器上启动，因此 `activation_token` 对现有表面的实际恢复/聚焦效果尚未做端到端观测；该路径只通过编译与客户端的 token 接收测试。本机没有启用真实 GNOME AppIndicator 扩展/StatusNotifierWatcher；托盘服务已用 `tests/tray_probe.rs` 和 `tests/fixtures/mock_status_notifier_watcher.py` 验证能向 StatusNotifierWatcher 注册，但未在真实 GNOME 顶栏完成图标/菜单观察。X11 的任务栏窗口管理器也没有安装，任务栏按钮本身未通过真实面板观察，只验证了窗口图标属性和最小化后的焦点恢复。
 
@@ -130,7 +130,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 - 应用匹配会同时索引 `.lnk` 载荷中的目标可执行文件名（例如 `微信.lnk` → `WeChat.exe` 会加入 `wechat` 别名，类似 Windows 开始菜单按应用元数据而非仅显示名搜索的行为）、`.url` 的 URL、以及中文名称的拼音首字母，因此 `微信`、`wechat`、`wx` 都能命中同一个应用。
 - 应用通过 `Action::Launch` 启动：`.lnk`/`.url` 使用 ShellExecute（`open` crate），`.exe` 直接启动并以其所在目录为工作目录；不再走普通文件的 `OpenPath` 分支。
 - 应用图标通过 `SHGetFileInfoW` + `GetIconInfo` + `GetDIBits` 提取为 32×32 RGBA PNG，保存在 `cache/app-icons/<hash>.png`；首次扫描并行提取（COM 按调用线程初始化），之后启动直接复用缓存。没有可用图标的条目回退到统一的类型图标块。
-- 搜索结果按优先级分组排序：计算器 → 系统命令 → 应用程序 → 文件；同一组内按模糊匹配分数和使用频率排序。系统命令（锁屏、睡眠、清空回收站、重新加载、重建索引、退出）支持宽松关键词匹配（如 `trash`、`empty`、`lock s`），命中后排在应用和文件前面；精确关键词（`lock`、`sleep`、`emptytrash`、`quit` 等）优先展示，同时保留下方仍匹配的应用/文件；收藏命中的普通查询排在应用之前。
+- 搜索结果排序：计算器、系统命令和命中的收藏作为优先层；应用与文件按相关度分数统一排序（同等相关度下应用略优先），应用显示名称/本地化名称/拼音权重高于关键词、描述与桌面文件名、可执行文件名等路径派生文本，连续文件名匹配优先于路径中的分散匹配，跨词/跨翻译的弱子序列会被过滤，使用频率与最近使用只提供较小加成。系统命令（锁屏、睡眠、清空回收站、重新加载、重建索引、退出）支持宽松关键词匹配（如 `trash`、`empty`、`lock s`），命中后排在应用和文件前面；精确关键词（`lock`、`sleep`、`emptytrash`、`quit` 等）优先展示，同时保留下方仍匹配的应用/文件；收藏命中的普通查询排在应用之前。
 - 文件索引在 Windows 上跳过 `.lnk`/`.url` 快捷方式，避免桌面和开始菜单快捷方式作为普通文件与应用程序重复出现。
 - 通过 Shell 打开 `.lnk`/`.url`/`.exe`（`open` crate）及普通文件关联。
 - 文件管理器定位使用 `explorer.exe /select,<path>`。

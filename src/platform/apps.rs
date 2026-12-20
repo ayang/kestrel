@@ -11,11 +11,21 @@ pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub name_lower: String,
-    /// Combined lowercase text used for fuzzy matching (localized names,
-    /// keywords, executable names and other metadata).
-    pub search_lower: String,
-    /// Lowercase pinyin initials of the searchable text, so ASCII queries such
-    /// as `wx` can match `微信`.
+    /// Alternate display names (localized names, default English name,
+    /// shortcut target names, macOS bundle display names). Matched with a high
+    /// weight close to the display name.
+    pub alias_lower: String,
+    /// Explicit search keywords and generic category names
+    /// (`Keywords`, `GenericName`). Matched slightly below alternate names.
+    pub keyword_lower: String,
+    /// Description/comment text, matched with a moderate weight.
+    pub description_lower: String,
+    /// Path-derived search text (desktop file id, executable stem, parent
+    /// folder). Matched with a low weight so path coincidences do not outrank
+    /// file names.
+    pub path_lower: String,
+    /// Lowercase pinyin initials of the searchable name/alias text, so ASCII
+    /// queries such as `wx` can match `微信`.
     pub pinyin_lower: String,
     pub path: PathBuf,
     /// Present when the application can be spawned directly (Linux `.desktop`).
@@ -53,6 +63,92 @@ fn normalize_app_dir(input: &str) -> PathBuf {
     } else {
         crate::platform::paths::home_dir().join(expanded)
     }
+}
+
+/// Curated Chinese aliases for common system apps whose desktop entries only
+/// ship an English display name on many distributions. These are added to the
+/// alias field so both Chinese text and pinyin (initials/full) can find them.
+const SYSTEM_APP_ALIASES: &[(&[&str], &[&str])] = &[
+    (&["calculator", "kcalc", "qalculate"], &["计算器"]),
+    (&["calendar"], &["日历", "日程"]),
+    (&["clocks", "clock"], &["时钟", "闹钟"]),
+    (&["weather"], &["天气"]),
+    (&["maps"], &["地图"]),
+    (&["contacts"], &["联系人", "通讯录"]),
+    (&["camera", "snapshot"], &["相机"]),
+    (&["screenshot"], &["截图"]),
+    (
+        &[
+            "system monitor",
+            "systemmonitor",
+            "gnome-system-monitor",
+            "ksysguard",
+        ],
+        &["系统监视器", "任务管理器"],
+    ),
+    (&["nautilus", "file manager"], &["文件", "文件管理器"]),
+    (
+        &["terminal", "ptyxis", "konsole", "gnome-terminal"],
+        &["终端"],
+    ),
+    (
+        &[
+            "settings",
+            "preferences",
+            "control center",
+            "gnome-control-center",
+        ],
+        &["设置", "系统设置"],
+    ),
+    (
+        &["text editor", "gedit", "kate", "texteditor"],
+        &["文本编辑器", "编辑器"],
+    ),
+    (
+        &["document viewer", "evince", "papers", "okular"],
+        &["文档查看器", "阅读器"],
+    ),
+    (
+        &["archive manager", "file roller", "ark"],
+        &["归档管理器", "压缩包"],
+    ),
+    (
+        &["software", "app store", "software center"],
+        &["软件", "应用商店"],
+    ),
+    (
+        &["disks", "disk utility", "gnome-disks"],
+        &["磁盘", "磁盘管理"],
+    ),
+    (&["logs", "log viewer"], &["日志"]),
+    (&["tweaks"], &["优化", "调整"]),
+    (&["music", "rhythmbox"], &["音乐"]),
+    (
+        &["video", "showtime", "totem", "vlc"],
+        &["视频", "视频播放器", "播放器"],
+    ),
+    (&["photos", "shotwell"], &["照片", "图片"]),
+];
+
+fn system_app_aliases(desktop_id: &str, name: &str) -> &'static [&'static str] {
+    let mut haystack = String::with_capacity(desktop_id.len() + name.len() + 1);
+    haystack.push_str(&desktop_id.to_ascii_lowercase());
+    haystack.push(' ');
+    haystack.push_str(&name.to_lowercase());
+    for (keys, aliases) in SYSTEM_APP_ALIASES {
+        if keys.iter().any(|key| haystack.contains(key)) {
+            return aliases;
+        }
+    }
+    &[]
+}
+
+/// Build pinyin search tokens (initials and full pinyin) for Han runs only.
+/// ASCII text is ignored here because names, aliases and keywords are scored
+/// separately; duplicating them in the pinyin field would inflate matches and
+/// distort ranking.
+fn app_pinyin_lower(search: &str) -> String {
+    crate::pinyin::search_terms_lower(search)
 }
 
 fn default_portable_dirs() -> Vec<PathBuf> {
@@ -253,17 +349,25 @@ fn linux_portable_entry(path: &Path, is_appimage: bool) -> Option<AppEntry> {
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let mut search = format!("{display_name} {file_name} {parent_name}");
-    if is_appimage {
-        search.push_str(" appimage");
-    }
-    let search = search.to_lowercase();
+    let keywords = if is_appimage {
+        "appimage".to_string()
+    } else {
+        String::new()
+    };
+    let path_lower = format!("{file_name} {parent_name}").trim().to_lowercase();
+    let alias_lower = system_app_aliases(file_name, &display_name)
+        .join(" ")
+        .to_lowercase();
+    let pinyin_lower = app_pinyin_lower(&format!("{display_name} {alias_lower} {keywords}"));
     let icon_path = adjacent_portable_icon(path);
     Some(AppEntry {
         id: format!("app:{}", path.display()),
         name_lower: display_name.to_lowercase(),
-        pinyin_lower: crate::pinyin::initials_lower(&search),
-        search_lower: search,
+        alias_lower,
+        keyword_lower: keywords.to_lowercase(),
+        description_lower: String::new(),
+        path_lower,
+        pinyin_lower,
         name: display_name,
         path: path.to_path_buf(),
         launch: Some(LaunchSpec {
@@ -271,11 +375,7 @@ fn linux_portable_entry(path: &Path, is_appimage: bool) -> Option<AppEntry> {
             args: Vec::new(),
             cwd: path.parent().map(Path::to_path_buf),
         }),
-        keywords: if is_appimage {
-            "appimage".into()
-        } else {
-            String::new()
-        },
+        keywords,
         icon_path,
     })
 }
@@ -412,12 +512,49 @@ fn collect_files_with_extension(dir: &Path, extension: &str, depth: u8, out: &mu
     }
 }
 
+/// Cap translated metadata folded into search text so large multi-language
+/// comments do not dominate matching or memory use.
+const MAX_APP_ALIAS_CHARS: usize = 512;
+const MAX_APP_KEYWORD_CHARS: usize = 512;
+const MAX_APP_DESCRIPTION_CHARS: usize = 512;
+const MAX_APP_PATH_CHARS: usize = 512;
+
+fn append_search_text(target: &mut String, used: &mut usize, limit: usize, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    let separator = usize::from(!target.is_empty());
+    let remaining = limit.saturating_sub(*used + separator);
+    if remaining == 0 {
+        return;
+    }
+    let mut cut = remaining.min(value.len());
+    while cut > 0 && !value.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if cut == 0 {
+        return;
+    }
+    if separator == 1 {
+        target.push(' ');
+        *used += 1;
+    }
+    target.push_str(&value[..cut]);
+    *used += cut;
+}
+
 /// Parse one freedesktop desktop entry. Returns `None` for hidden, non-application
 /// or malformed entries.
 pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
+    let locale = current_locale();
+    let mut alias_text = String::new();
+    let mut alias_used = 0usize;
+    let mut keyword_text = String::new();
+    let mut keyword_used = 0usize;
+    let mut description_text = String::new();
+    let mut description_used = 0usize;
     let mut name: Option<String> = None;
     let mut localized_names: HashMap<String, String> = HashMap::new();
-    let mut extra_search: Vec<String> = Vec::new();
     let mut exec: Option<String> = None;
     let mut icon: Option<String> = None;
     let mut keywords = String::new();
@@ -455,24 +592,81 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
             "Type" => entry_type = value.to_string(),
             "TryExec" => try_exec = Some(value.to_string()),
             _ => {
-                // Localized variants such as `Name[zh_CN]`, plus generic
-                // names and comments are useful search aliases even when the
-                // desktop uses a different language than ours.
+                // Localized names, generic names and keywords are high-value
+                // aliases. Comments are description text, and translated
+                // descriptions are only kept for the active locale so a file
+                // with dozens of translations stays compact.
                 if let Some(inner) = key.strip_prefix("Name[").and_then(|k| k.strip_suffix(']')) {
                     if !value.is_empty() {
                         localized_names.insert(inner.to_string(), value.to_string());
-                        extra_search.push(value.to_string());
+                        append_search_text(
+                            &mut alias_text,
+                            &mut alias_used,
+                            MAX_APP_ALIAS_CHARS,
+                            value,
+                        );
                     }
-                } else if key.starts_with("GenericName")
-                    || key.starts_with("Comment")
-                    || key.starts_with("X-GNOME-FullName")
+                } else if let Some(inner) = key
+                    .strip_prefix("GenericName[")
+                    .and_then(|k| k.strip_suffix(']'))
                 {
+                    if !value.is_empty() && locale_matches(inner, locale.as_deref()) {
+                        append_search_text(
+                            &mut keyword_text,
+                            &mut keyword_used,
+                            MAX_APP_KEYWORD_CHARS,
+                            value,
+                        );
+                    }
+                } else if let Some(inner) = key
+                    .strip_prefix("Comment[")
+                    .and_then(|k| k.strip_suffix(']'))
+                {
+                    if !value.is_empty() && locale_matches(inner, locale.as_deref()) {
+                        append_search_text(
+                            &mut description_text,
+                            &mut description_used,
+                            MAX_APP_DESCRIPTION_CHARS,
+                            value,
+                        );
+                    }
+                } else if key.starts_with("GenericName") {
                     if !value.is_empty() && !value.eq_ignore_ascii_case("true") {
-                        extra_search.push(value.to_string());
+                        append_search_text(
+                            &mut keyword_text,
+                            &mut keyword_used,
+                            MAX_APP_KEYWORD_CHARS,
+                            value,
+                        );
+                    }
+                } else if key.starts_with("X-GNOME-FullName") {
+                    if !value.is_empty() && !value.eq_ignore_ascii_case("true") {
+                        append_search_text(
+                            &mut alias_text,
+                            &mut alias_used,
+                            MAX_APP_ALIAS_CHARS,
+                            value,
+                        );
+                    }
+                } else if key.starts_with("Comment") {
+                    if !value.is_empty() && !value.eq_ignore_ascii_case("true") {
+                        append_search_text(
+                            &mut description_text,
+                            &mut description_used,
+                            MAX_APP_DESCRIPTION_CHARS,
+                            value,
+                        );
                     }
                 } else if let Some(rest) = key.strip_prefix("Keywords[") {
-                    if rest.ends_with(']') && !value.is_empty() {
-                        extra_search.push(value.replace(';', " "));
+                    if let Some(inner) = rest.strip_suffix(']') {
+                        if !value.is_empty() && locale_matches(inner, locale.as_deref()) {
+                            append_search_text(
+                                &mut keyword_text,
+                                &mut keyword_used,
+                                MAX_APP_KEYWORD_CHARS,
+                                &value.replace(';', " "),
+                            );
+                        }
                     }
                 }
             }
@@ -485,7 +679,7 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
     if default_name.is_empty() {
         return None;
     }
-    let name = localized_name_for_locale(&localized_names).unwrap_or(default_name);
+    let name = localized_name_for_locale(&localized_names).unwrap_or_else(|| default_name.clone());
     if let Some(try_exec) = &try_exec {
         if !try_exec.is_empty() && !open::command_exists(try_exec) {
             return None;
@@ -510,35 +704,76 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
         .as_ref()
         .map(|spec| spec.program.as_str())
         .unwrap_or("");
-    let mut search = format!(
-        "{name} {}",
-        path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
-    );
-    for value in &extra_search {
-        search.push(' ');
-        search.push_str(value);
+    let mut alias_lower = String::new();
+    let mut alias_budget = 0usize;
+    if !default_name.eq_ignore_ascii_case(&name) {
+        append_search_text(
+            &mut alias_lower,
+            &mut alias_budget,
+            MAX_APP_ALIAS_CHARS,
+            &default_name,
+        );
     }
-    if !keywords.is_empty() {
-        search.push(' ');
-        search.push_str(&keywords);
+    let desktop_id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    for alias in system_app_aliases(desktop_id, &name) {
+        append_search_text(
+            &mut alias_lower,
+            &mut alias_budget,
+            MAX_APP_ALIAS_CHARS,
+            alias,
+        );
+    }
+    append_search_text(
+        &mut alias_lower,
+        &mut alias_budget,
+        MAX_APP_ALIAS_CHARS,
+        &alias_text,
+    );
+    let alias_lower = alias_lower.to_lowercase();
+    let mut keyword_lower = String::new();
+    let mut keyword_budget = 0usize;
+    append_search_text(
+        &mut keyword_lower,
+        &mut keyword_budget,
+        MAX_APP_KEYWORD_CHARS,
+        &keywords,
+    );
+    append_search_text(
+        &mut keyword_lower,
+        &mut keyword_budget,
+        MAX_APP_KEYWORD_CHARS,
+        &keyword_text,
+    );
+    let keyword_lower = keyword_lower.to_lowercase();
+    let description_lower = description_text.to_lowercase();
+    let mut path_lower = String::new();
+    let mut path_budget = 0usize;
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        append_search_text(&mut path_lower, &mut path_budget, MAX_APP_PATH_CHARS, stem);
     }
     if let Some(stem) = Path::new(program)
         .file_stem()
         .and_then(|stem| stem.to_str())
     {
-        if !stem.is_empty() && !search.to_lowercase().contains(&stem.to_lowercase()) {
-            search.push(' ');
-            search.push_str(stem);
+        if !path_lower.to_lowercase().contains(&stem.to_lowercase()) {
+            append_search_text(&mut path_lower, &mut path_budget, MAX_APP_PATH_CHARS, stem);
         }
     }
+    let path_lower = path_lower.to_lowercase();
+    let pinyin_source = format!("{name} {alias_lower} {keyword_lower}");
     let icon_path = icon.as_deref().and_then(resolve_icon_file);
     let id = format!("app:{}", path.display());
-    let search = search.to_lowercase();
     Some(AppEntry {
         id,
         name_lower: name.to_lowercase(),
-        pinyin_lower: crate::pinyin::initials_lower(&search),
-        search_lower: search,
+        alias_lower,
+        keyword_lower,
+        description_lower,
+        path_lower,
+        pinyin_lower: app_pinyin_lower(&pinyin_source),
         name,
         path: path.to_path_buf(),
         launch,
@@ -547,9 +782,8 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
     })
 }
 
-/// Select the user's locale variant such as `Name[zh_CN]`, falling back to the
-/// language-only key (`Name[zh]`).
-fn localized_name_for_locale(names: &HashMap<String, String>) -> Option<String> {
+/// Normalize the active locale (`zh_CN.UTF-8` → `zh_CN`), ignoring C/POSIX.
+fn current_locale() -> Option<String> {
     let raw = std::env::var("LC_ALL")
         .ok()
         .filter(|value| !value.is_empty())
@@ -567,15 +801,34 @@ fn localized_name_for_locale(names: &HashMap<String, String>) -> Option<String> 
         .next()
         .unwrap_or("");
     if base.is_empty() || base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix") {
-        return None;
+        None
+    } else {
+        Some(base.to_string())
     }
+}
+
+fn locale_matches(candidate: &str, locale: Option<&str>) -> bool {
+    let Some(locale) = locale else {
+        return false;
+    };
+    if candidate.eq_ignore_ascii_case(locale) {
+        return true;
+    }
+    let language = locale.split('_').next().unwrap_or(locale);
+    candidate.eq_ignore_ascii_case(language)
+}
+
+/// Select the user's locale variant such as `Name[zh_CN]`, falling back to the
+/// language-only key (`Name[zh]`).
+fn localized_name_for_locale(names: &HashMap<String, String>) -> Option<String> {
+    let base = current_locale()?;
     if let Some(value) = names
         .iter()
-        .find_map(|(locale, value)| locale.eq_ignore_ascii_case(base).then(|| value.clone()))
+        .find_map(|(locale, value)| locale.eq_ignore_ascii_case(&base).then(|| value.clone()))
     {
         return Some(value);
     }
-    let language = base.split('_').next().unwrap_or(base);
+    let language = base.split('_').next().unwrap_or(&base);
     names
         .iter()
         .find_map(|(locale, value)| locale.eq_ignore_ascii_case(language).then(|| value.clone()))
@@ -1233,15 +1486,28 @@ fn macos_app_entry(path: &Path) -> Option<AppEntry> {
     let fallback_name = path.file_stem().and_then(|stem| stem.to_str())?;
     let metadata = macos_app_metadata(path, fallback_name);
     let name = metadata.display_name;
-    let search =
-        format!("{fallback_name} {name} {}", metadata.search_extra.join(" ")).to_lowercase();
+    let mut alias_parts = vec![fallback_name.to_string()];
+    alias_parts.extend(metadata.search_extra.iter().cloned());
+    alias_parts.extend(
+        system_app_aliases(fallback_name, &name)
+            .iter()
+            .map(|alias| (*alias).to_string()),
+    );
+    let alias_lower = alias_parts.join(" ").to_lowercase();
+    let keyword_lower = String::new();
+    let description_lower = String::new();
+    let path_lower = metadata.path_extra.join(" ").to_lowercase();
+    let pinyin_lower = app_pinyin_lower(&format!("{name} {alias_lower}"));
     let id = format!("app:{}", path.display());
     let icon_path = macos_app_icon(path);
     Some(AppEntry {
         id,
         name_lower: name.to_lowercase(),
-        pinyin_lower: crate::pinyin::initials_lower(&search),
-        search_lower: search,
+        alias_lower,
+        keyword_lower,
+        description_lower,
+        path_lower,
+        pinyin_lower,
         name,
         path: path.to_path_buf(),
         launch: None,
@@ -1292,6 +1558,7 @@ fn scan_macos_dir(dir: &Path, depth: u8, out: &mut Vec<AppEntry>, budget: &mut u
 struct MacAppMetadata {
     display_name: String,
     search_extra: Vec<String>,
+    path_extra: Vec<String>,
 }
 
 /// Read bundle metadata from `Info.plist` and localized `InfoPlist.strings`
@@ -1301,6 +1568,7 @@ struct MacAppMetadata {
 fn macos_app_metadata(app_path: &Path, fallback_name: &str) -> MacAppMetadata {
     let mut display_name = fallback_name.to_string();
     let mut search_extra: Vec<String> = Vec::new();
+    let mut path_extra: Vec<String> = Vec::new();
     let contents = app_path.join("Contents");
     if let Ok(bytes) = fs::read(contents.join("Info.plist")) {
         if let Ok(info) = plist::Value::from_reader(std::io::Cursor::new(bytes)) {
@@ -1319,9 +1587,12 @@ fn macos_app_metadata(app_path: &Path, fallback_name: &str) -> MacAppMetadata {
                     display_name = name.clone();
                     search_extra.push(name);
                 }
-                for key in ["CFBundleName", "CFBundleExecutable", "CFBundleIdentifier"] {
+                if let Some(value) = get("CFBundleName") {
+                    search_extra.push(value);
+                }
+                for key in ["CFBundleExecutable", "CFBundleIdentifier"] {
                     if let Some(value) = get(key) {
-                        search_extra.push(value);
+                        path_extra.push(value);
                     }
                 }
             }
@@ -1361,6 +1632,7 @@ fn macos_app_metadata(app_path: &Path, fallback_name: &str) -> MacAppMetadata {
     MacAppMetadata {
         display_name,
         search_extra,
+        path_extra,
     }
 }
 
@@ -1670,17 +1942,16 @@ fn windows_entry_for_path(path: &Path, ext: &str) -> Option<AppEntry> {
         return None;
     }
     let name = stem.to_string();
-    let launch = Some(LaunchSpec {
-        program: path.to_string_lossy().into_owned(),
-        args: Vec::new(),
-        cwd: path.parent().map(Path::to_path_buf),
-    });
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
     let parent_name = path
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    let mut search = format!("{name} {name} {parent_name}");
+    let mut alias_lower = String::new();
     // Windows' shell search knows shortcuts by their target executable's
     // name as well as the localized shortcut label (for example a Chinese
     // `微信.lnk` pointing at `WeChat.exe` is found by typing `wechat`).
@@ -1693,8 +1964,8 @@ fn windows_entry_for_path(path: &Path, ext: &str) -> Option<AppEntry> {
         {
             if let Ok(bytes) = fs::read(path) {
                 for hint in extract_lnk_hints(&bytes) {
-                    search.push(' ');
-                    search.push_str(&hint);
+                    alias_lower.push(' ');
+                    alias_lower.push_str(&hint);
                 }
             }
         }
@@ -1706,18 +1977,29 @@ fn windows_entry_for_path(path: &Path, ext: &str) -> Option<AppEntry> {
         if let Ok(text) = fs::read_to_string(path) {
             for line in text.lines() {
                 if let Some(url) = line.strip_prefix("URL=") {
-                    search.push(' ');
-                    search.push_str(url.trim());
+                    alias_lower.push(' ');
+                    alias_lower.push_str(url.trim());
                 }
             }
         }
     }
-    let search = search.to_lowercase();
+    for alias in system_app_aliases(&lower, &name) {
+        alias_lower.push(' ');
+        alias_lower.push_str(alias);
+    }
+    let alias_lower = alias_lower.trim().to_lowercase();
+    let keyword_lower = String::new();
+    let description_lower = String::new();
+    let path_lower = format!("{file_name} {parent_name}").trim().to_lowercase();
+    let pinyin_lower = app_pinyin_lower(&format!("{name} {alias_lower}"));
     Some(AppEntry {
         id: format!("app:{}", path.display()),
         name_lower: name.to_ascii_lowercase(),
-        pinyin_lower: crate::pinyin::initials_lower(&search),
-        search_lower: search,
+        alias_lower,
+        keyword_lower,
+        description_lower,
+        path_lower,
+        pinyin_lower,
         name,
         path: path.to_path_buf(),
         launch,
@@ -2096,7 +2378,52 @@ mod tests {
         let spec = entry.launch.unwrap();
         assert_eq!(spec.program, "example");
         assert_eq!(spec.args, vec!["--open"]);
-        assert!(entry.search_lower.contains("demo"));
+        assert!(entry.keyword_lower.contains("demo"));
+    }
+
+    #[test]
+    fn common_system_apps_have_chinese_aliases_and_pinyin() {
+        let calc = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Calculator\nExec=gnome-calculator\n",
+            Path::new("/usr/share/applications/org.gnome.Calculator.desktop"),
+        )
+        .expect("calculator desktop entry should parse");
+        assert!(calc.alias_lower.contains("计算器"));
+        assert!(calc.pinyin_lower.contains("jsq"), "{}", calc.pinyin_lower);
+        assert!(
+            calc.pinyin_lower.contains("jisuanqi"),
+            "{}",
+            calc.pinyin_lower
+        );
+        let calendar = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Calendar\nExec=gnome-calendar\n",
+            Path::new("/usr/share/applications/org.gnome.Calendar.desktop"),
+        )
+        .expect("calendar desktop entry should parse");
+        assert!(calendar.alias_lower.contains("日历"));
+        assert!(
+            calendar.pinyin_lower.contains("rili"),
+            "{}",
+            calendar.pinyin_lower
+        );
+    }
+
+    #[test]
+    fn desktop_search_categories_are_separated() {
+        let text = "[Desktop Entry]\nType=Application\nName=Demo App\n\
+Keywords=alpha;beta;\nComment=Does gamma things\nExec=/opt/demo/bin/demobin\n";
+        let entry = parse_desktop_entry(text, Path::new("/tmp/org.example.demo.desktop"))
+            .expect("desktop entry should parse");
+        assert_eq!(entry.name_lower, "demo app");
+        assert!(entry.keyword_lower.contains("alpha"));
+        assert!(entry.keyword_lower.contains("beta"));
+        assert!(entry.description_lower.contains("gamma"));
+        assert!(!entry.keyword_lower.contains("gamma"));
+        assert!(!entry.alias_lower.contains("gamma"));
+        assert!(entry.path_lower.contains("org.example.demo"));
+        assert!(entry.path_lower.contains("demobin"));
+        assert!(!entry.alias_lower.contains("org.example.demo"));
+        assert!(!entry.keyword_lower.contains("org.example.demo"));
     }
 
     #[test]
@@ -2190,17 +2517,52 @@ mod tests {
     }
 
     #[test]
+    fn search_metadata_is_bounded() {
+        let mut text = String::from(
+            "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\nComment=Demo application\n",
+        );
+        for index in 0..40 {
+            text.push_str(&format!(
+                "Comment[zz_{index}]={}\n",
+                "translated description ".repeat(20)
+            ));
+        }
+        text.push_str(&format!(
+            "Comment={}\n",
+            "long default description ".repeat(200)
+        ));
+        let entry = parse_desktop_entry(&text, Path::new("/tmp/demo.desktop"))
+            .expect("desktop entry should parse");
+        assert!(
+            entry.alias_lower.len() + entry.keyword_lower.len() + entry.description_lower.len()
+                < 2048,
+            "search metadata should stay bounded, got {} + {} + {} chars",
+            entry.alias_lower.len(),
+            entry.keyword_lower.len(),
+            entry.description_lower.len()
+        );
+        assert!(entry.description_lower.contains("demo application"));
+    }
+
+    #[test]
     fn localized_desktop_names_and_exec_names_are_searchable() {
         let text = "[Desktop Entry]\nType=Application\nName=WeChat\nName[zh_CN]=微信\n\
 GenericName=Chat\nExec=/opt/wechat/bin/wechat %U\nComment=Instant messaging\n";
         let entry = parse_desktop_entry(text, Path::new("/tmp/com.tencent.wechat.desktop"))
             .expect("desktop entry should parse");
-        assert!(entry.search_lower.contains("wechat"));
-        assert!(entry.search_lower.contains("微信"));
-        assert!(entry.search_lower.contains("messaging"));
+        assert!(entry.name_lower.contains("wechat") || entry.name_lower.contains("微信"));
+        assert!(entry.alias_lower.contains("wechat"));
+        assert!(entry.alias_lower.contains("微信"));
+        assert!(entry.keyword_lower.contains("chat"));
+        assert!(entry.description_lower.contains("messaging"));
         assert!(
             entry.pinyin_lower.contains("wx"),
             "pinyin initials missing: {}",
+            entry.pinyin_lower
+        );
+        assert!(
+            entry.pinyin_lower.contains("weixin"),
+            "full pinyin missing: {}",
             entry.pinyin_lower
         );
         assert!(entry.name == "WeChat" || entry.name == "微信");

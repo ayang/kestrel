@@ -486,6 +486,7 @@ pub struct KestrelApp {
     section: String,
     last_search_ms: f32,
     scroll_to_selected: bool,
+    results_scroll_generation: u64,
     input_focus_pending: bool,
     preview_open: bool,
     preview_cache: Option<PreviewData>,
@@ -767,6 +768,7 @@ impl KestrelApp {
             section: String::new(),
             last_search_ms: 0.0,
             scroll_to_selected: false,
+            results_scroll_generation: 0,
             input_focus_pending: true,
             preview_open: false,
             preview_cache: None,
@@ -2010,6 +2012,7 @@ impl KestrelApp {
         self.query = query.to_string();
         self.selected = 0;
         self.scroll_to_selected = false;
+        self.results_scroll_generation = self.results_scroll_generation.wrapping_add(1);
         self.input_focus_pending = true;
         self.action_palette = None;
         self.update_results(ctx);
@@ -2248,6 +2251,7 @@ impl KestrelApp {
         self.query.clear();
         self.results.clear();
         self.selected = 0;
+        self.results_scroll_generation = self.results_scroll_generation.wrapping_add(1);
         self.section.clear();
         self.auto_hide_at = None;
         self.input_focus_pending = false;
@@ -2268,6 +2272,7 @@ impl KestrelApp {
         self.startup_focus_requests = self.startup_focus_requests.max(4);
         self.query.clear();
         self.selected = 0;
+        self.results_scroll_generation = self.results_scroll_generation.wrapping_add(1);
         self.auto_hide_at = None;
         self.preview_open = false;
         self.preview_cache = None;
@@ -2539,6 +2544,7 @@ impl KestrelApp {
         self.settings_roots = self.config.file_roots.join("\n");
         self.settings_app_dirs = self.config.app_dirs.join("\n");
         self.extension_json_input.clear();
+        self.results_scroll_generation = self.results_scroll_generation.wrapping_add(1);
         self.query.clear();
         self.input_focus_pending = false;
         self.auto_hide_at = None;
@@ -2565,6 +2571,7 @@ impl KestrelApp {
         self.in_settings = false;
         self.query.clear();
         self.compact_window = self.should_use_compact();
+        self.results_scroll_generation = self.results_scroll_generation.wrapping_add(1);
         self.selected = 0;
         self.settings_message = None;
         self.confirm_remove = None;
@@ -2983,6 +2990,7 @@ impl KestrelApp {
                     if query_changed {
                         self.selected = 0;
                         self.scroll_to_selected = false;
+                        self.results_scroll_generation = self.results_scroll_generation.wrapping_add(1);
                         self.auto_hide_at = None;
                         self.action_palette = None;
                         self.completion_cycle = None;
@@ -3175,6 +3183,7 @@ impl KestrelApp {
                     let mut hovered_index: Option<usize> = None;
                     let selected_index = self.selected;
                     let scroll_to_selected = self.scroll_to_selected;
+                    let results_scroll_salt = self.results_scroll_generation;
                     let results_snapshot: Vec<LauncherItem> = self.results.clone();
                     ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
@@ -3183,7 +3192,7 @@ impl KestrelApp {
                         Layout::top_down(Align::Min),
                         |ui| {
                     ScrollArea::vertical()
-                        .id_salt("kestrel_results")
+                        .id_salt(("kestrel_results", results_scroll_salt))
                         .auto_shrink([false, false])
                         .max_height(scroll_h)
                         .show(ui, |ui| {
