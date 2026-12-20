@@ -1,6 +1,6 @@
 # 打包与发布
 
-本文说明如何为各平台创建 Kestrel 发行包，以及如何把发行包发布到 GitHub Release。
+本文说明如何为各平台创建 Kestrel 发行包，以及如何把发行包发布到 GitHub Release 和百度网盘。
 
 ## 前置条件
 
@@ -81,6 +81,31 @@ bash scripts/publish-release.sh v0.1.0
 ```
 
 脚本会匹配 `dist/kestrel-*.tar.gz`、`kestrel-*.zip`、`kestrel-*.dmg`、`kestrel_*.deb`，生成 `SHA256SUMS`，并在 Release 已存在时用 `--clobber` 上传。发布前请确认标签与 `Cargo.toml` 版本一致。
+
+## 同步到百度网盘
+
+`scripts/upload-release-baidu.sh` 会从 GitHub 拉取最新 Release（`/releases/latest`）的全部资产，校验 `SHA256SUMS`（文件存在时），再用 [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go) 上传到百度网盘。网盘目录结构：
+
+- `/分享/kestrel/<tag>/`：每个版本一个目录，上传后保留（例如 `/分享/kestrel/v0.1.2/`）。
+- `/分享/kestrel/latest/`：始终只放最新版；每次上传前会清空该目录中的旧文件，再从版本目录复制最新资产过去。
+
+```bash
+# 前提：本机已安装并登录 BaiduPCS-Go（只需一次）
+BaiduPCS-Go login -bduss=<BDUSS> -stoken=<STOKEN>
+
+bash scripts/upload-release-baidu.sh
+```
+
+可用参数：
+
+- `--repo <owner/repo>`：GitHub 仓库，默认从 `git remote get-url origin` 解析。
+- `--remote-dir <path>`：网盘根目录，默认 `/分享/kestrel`；不存在的多级目录会自动创建。
+- `--latest-name <name>`：根目录下“最新版”子目录名，默认 `latest`（可改为例如 `最新版`）。
+- `--local-dir <dir>`：把下载的资产保留在本地目录（默认使用临时目录并在结束后清理）。
+- `--policy <skip|overwrite|rsync>`：上传同名文件策略，默认 `overwrite`；旧于 v4.0.0 的 BaiduPCS-Go 不支持该参数时可传 `--policy ""`。
+- `--pcs <path>`：BaiduPCS-Go 可执行文件路径，默认取 `$BAIDUPCS_GO` 或 PATH 中的 `BaiduPCS-Go`。
+
+Release 信息优先通过已登录的 `gh` CLI 获取；没有 `gh` 时回退到 GitHub REST API，可设置 `GITHUB_TOKEN` 或 `GH_TOKEN` 环境变量（匿名 API 有速率限制）。脚本不保存任何凭据，登录态由 `gh` 和 BaiduPCS-Go 自己管理。
 
 ## 安装包说明
 
