@@ -1942,6 +1942,11 @@ fn windows_entry_for_path(path: &Path, ext: &str) -> Option<AppEntry> {
         return None;
     }
     let name = stem.to_string();
+    let launch = Some(LaunchSpec {
+        program: path.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        cwd: path.parent().map(Path::to_path_buf),
+    });
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2550,9 +2555,12 @@ Keywords=alpha;beta;\nComment=Does gamma things\nExec=/opt/demo/bin/demobin\n";
 GenericName=Chat\nExec=/opt/wechat/bin/wechat %U\nComment=Instant messaging\n";
         let entry = parse_desktop_entry(text, Path::new("/tmp/com.tencent.wechat.desktop"))
             .expect("desktop entry should parse");
-        assert!(entry.name_lower.contains("wechat") || entry.name_lower.contains("微信"));
-        assert!(entry.alias_lower.contains("wechat"));
-        assert!(entry.alias_lower.contains("微信"));
+        // The active locale decides which name becomes `name_lower`; both the
+        // default English name and localized names must remain searchable
+        // across name + alias fields regardless of the host locale.
+        let names = format!("{} {}", entry.name_lower, entry.alias_lower);
+        assert!(names.contains("wechat"));
+        assert!(names.contains("微信"));
         assert!(entry.keyword_lower.contains("chat"));
         assert!(entry.description_lower.contains("messaging"));
         assert!(
