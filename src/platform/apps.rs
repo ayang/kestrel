@@ -563,6 +563,7 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
     let mut terminal = false;
     let mut entry_type = "Application".to_string();
     let mut try_exec: Option<String> = None;
+    let mut working_dir: Option<String> = None;
     let mut in_main_section = false;
 
     for line in text.lines() {
@@ -591,6 +592,7 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
             "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
             "Type" => entry_type = value.to_string(),
             "TryExec" => try_exec = Some(value.to_string()),
+            "Path" => working_dir = Some(value.to_string()),
             _ => {
                 // Localized names, generic names and keywords are high-value
                 // aliases. Comments are description text, and translated
@@ -691,13 +693,19 @@ pub fn parse_desktop_entry(text: &str, path: &Path) -> Option<AppEntry> {
         return None;
     }
     let (program, mut args) = (tokens[0].clone(), tokens[1..].to_vec());
+    // A desktop entry's `Path` is the program's working directory. Only use it
+    // when it is a real absolute directory; otherwise `open::launch` falls
+    // back to the user's home directory instead of Kestrel's own folder.
+    let working_dir = working_dir
+        .map(|dir| crate::util::expand_tilde(dir.trim()))
+        .filter(|dir| dir.is_absolute() && dir.is_dir());
     let launch = if terminal {
-        wrap_in_terminal(&program, &args)
+        wrap_in_terminal(&program, &args, working_dir)
     } else {
         Some(LaunchSpec {
             program,
             args: args.split_off(0),
-            cwd: None,
+            cwd: working_dir,
         })
     };
     let program = launch
@@ -1329,7 +1337,7 @@ fn valid_icon_png(path: &Path, status_ok: bool) -> bool {
     image::open(path).is_ok()
 }
 
-fn wrap_in_terminal(program: &str, args: &[String]) -> Option<LaunchSpec> {
+fn wrap_in_terminal(program: &str, args: &[String], cwd: Option<PathBuf>) -> Option<LaunchSpec> {
     let terminal = [
         "x-terminal-emulator",
         "gnome-terminal",
@@ -1344,7 +1352,7 @@ fn wrap_in_terminal(program: &str, args: &[String]) -> Option<LaunchSpec> {
         return Some(LaunchSpec {
             program: program.to_string(),
             args: args.to_vec(),
-            cwd: None,
+            cwd,
         });
     };
     let mut terminal_args = Vec::new();
@@ -1358,7 +1366,7 @@ fn wrap_in_terminal(program: &str, args: &[String]) -> Option<LaunchSpec> {
     Some(LaunchSpec {
         program: terminal.to_string(),
         args: terminal_args,
-        cwd: None,
+        cwd,
     })
 }
 
@@ -2384,6 +2392,29 @@ mod tests {
         assert_eq!(spec.program, "example");
         assert_eq!(spec.args, vec!["--open"]);
         assert!(entry.keyword_lower.contains("demo"));
+    }
+
+    #[test]
+    fn desktop_entry_path_sets_working_directory() {
+        let dir = std::env::temp_dir().join(format!("kestrel-desktop-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=Path Demo\nExec=demo --flag\nPath={}\n",
+            dir.display()
+        );
+        let entry = parse_desktop_entry(&text, Path::new("/tmp/path-demo.desktop")).expect("parse");
+        let spec = entry.launch.expect("desktop entry should launch");
+        assert_eq!(spec.cwd.as_deref(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_entry_missing_path_is_ignored() {
+        let text = "[Desktop Entry]\nType=Application\nName=Missing Path\nExec=demo\nPath=/nonexistent/kestrel-test-dir\n";
+        let entry = parse_desktop_entry(text, Path::new("/tmp/missing-path.desktop"))
+            .expect("desktop entry should parse");
+        let spec = entry.launch.expect("desktop entry should launch");
+        assert!(spec.cwd.is_none());
     }
 
     #[test]

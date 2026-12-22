@@ -3,7 +3,13 @@ use std::process::Command;
 use crate::model::SystemCommand;
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    match Command::new(program).args(args).status() {
+    let mut command = Command::new(program);
+    command.args(args);
+    // System helpers must see the desktop session environment, not Kestrel's
+    // rewritten GUI environment (for example Wayland lockers need
+    // `WAYLAND_DISPLAY`).
+    crate::platform::open::prepare_child_command(&mut command, None);
+    match command.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("{program} exited with {status}")),
         Err(error) => Err(format!("Could not run {program}: {error}")),

@@ -87,7 +87,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 
 ### Wayland 限制
 
-- Linux 桌面同时提供 Wayland 和 XWayland 时（GNOME/KDE 默认），Kestrel 默认把窗口运行在 XWayland 上（保留 Wayland portal 热键/托盘等会话集成），因为 winit 的 Wayland 窗口无法可靠地 unmap/重新显示同一根窗口，而 XWayland 的隐藏、最小化、定位和 `_NET_ACTIVE_WINDOW` 聚焦路径稳定。设置 `KESTREL_NATIVE_WAYLAND=1` 可强制使用原生 Wayland 窗口后端。
+- Linux 桌面同时提供 Wayland 和 XWayland 时（GNOME/KDE 默认），Kestrel 默认把窗口运行在 XWayland 上（保留 Wayland portal 热键/托盘等会话集成），因为 winit 的 Wayland 窗口无法可靠地 unmap/重新显示同一根窗口，而 XWayland 的隐藏、最小化、定位和 `_NET_ACTIVE_WINDOW` 聚焦路径稳定。设置 `KESTREL_NATIVE_WAYLAND=1` 可强制使用原生 Wayland 窗口后端。Kestrel 为自身窗口改写的 `WAYLAND_DISPLAY` / `XMODIFIERS` 以及内部会话标记（`KESTREL_WAYLAND_SESSION`、`KESTREL_XWAYLAND_WINDOW`）和 Kestrel 自身的启动上下文标记（`GIO_LAUNCHED_DESKTOP_FILE*`、`XDG_ACTIVATION_TOKEN`、`DESKTOP_STARTUP_ID`）只在本进程生效；由 Kestrel 启动的应用、打开的文件/URL、外部终端和系统命令会恢复桌面会话的原始环境变量，并以用户主目录作为默认工作目录（`.desktop` 条目声明 `Path=` 且为真实目录时使用该目录），避免 Wayland 原生应用（如 WebKitGTK 应用）因缺失 `WAYLAND_DISPLAY` 崩溃。
 
 - Wayland 会话（检测 `WAYLAND_DISPLAY` 或 `XDG_SESSION_TYPE=wayland`）通过 XDG Desktop Portal 的 `org.freedesktop.portal.GlobalShortcuts` 注册快捷键。桌面会显示确认或改键界面，最终组合键可能由桌面决定；没有实现该 portal 的合成器/桌面会收到错误提示，此时请把系统快捷键绑定到 `kestrel --show`。
 - xdg-desktop-portal 1.20+ 要求 host app 通过 `org.freedesktop.host.portal.Registry.Register` 声明 reverse-DNS app id，并要求 `GDesktopAppInfo` 能找到 `<app-id>.desktop`。Kestrel 使用 `dev.kestrel.Kestrel`；若系统目录中没有该条目，会在 `$XDG_DATA_HOME/applications/dev.kestrel.Kestrel.desktop`（默认 `~/.local/share/applications/`）写入一个 `NoDisplay=true` 的隐藏条目，并把自绘图标写到 `$XDG_DATA_HOME/icons/hicolor/256x256/apps/dev.kestrel.Kestrel.png`。条目带 `X-Kestrel-Portal-Alias=true` 标记，Kestrel 只会更新/删除自己写入的条目；如果 `$XDG_DATA_HOME` 不可写，会提示无法准备桌面条目。删除这个隐藏条目会导致 portal 注册再次失败，错误为 `An app id is required` 或 `App info not found`。
@@ -116,7 +116,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 ## macOS 运行说明
 
 - 应用扫描根目录：`/Applications`、`/System/Applications`、`/System/Applications/Utilities`、`~/Applications`，以及配置的 `app_dirs`/环境变量 `KESTREL_EXTRA_APP_DIRS`（冒号分隔）。文件搜索范围内的 `.app` 包也会被索引为条目并显示为应用（不进入包内目录）。
-- 文件打开/定位使用 `open` / `open -R`；系统命令使用 `pmset`、`osascript` 与控制台辅助程序。
+- 文件打开/定位使用 `open` / `open -R`；系统命令使用 `pmset`、`osascript` 与控制台辅助程序。通过 `launch` 直接启动的可执行文件在未指定工作目录时默认以用户主目录为工作目录，且不会继承 Kestrel 的内部环境标记。
 - `>` 命令通过 `osascript` 让配置的终端 App（默认 `Terminal`，也可由 `terminal` 指定 App 名称）执行 shell 命令；shell 同样按 `shell` → `$SHELL` → `/bin/sh` 选择。该路径未在 macOS 真机实测。
 - 实时全局热键依赖辅助功能/输入监控权限（由 macOS 的 `global-hotkey` 后端要求决定）；未授权时请用系统快捷键调用 `kestrel --show`。
 - 扩展脚本由内嵌 QuickJS 运行；扩展通过 `launch_app` 的 `program` 字段调用外部可执行文件时，需要自行保证该程序存在且架构兼容。
@@ -128,7 +128,7 @@ sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
 - 便携/绿色软件：额外扫描 `~/Apps`、`~/Applications` 以及配置的 `app_dirs` / `KESTREL_EXTRA_APP_DIRS`（分号分隔）中的 `.exe`/`.lnk`/`.url`（深度 3，额外条目上限 2000，跳过符号链接）。文件搜索范围内的 `.exe` 也会按应用结果处理。
 - `>` 命令默认优先使用 Windows Terminal（`wt`），否则直接打开 shell 的新控制台；可在设置 › General 或 `config.json` 的 `terminal` 指定终端程序，`shell` 指定 shell（优先级：`shell` → `%COMSPEC%` → `cmd.exe`）。
 - 应用匹配会同时索引 `.lnk` 载荷中的目标可执行文件名（例如 `微信.lnk` → `WeChat.exe` 会加入 `wechat` 别名，类似 Windows 开始菜单按应用元数据而非仅显示名搜索的行为）、`.url` 的 URL、以及中文名称的拼音首字母，因此 `微信`、`wechat`、`wx` 都能命中同一个应用。
-- 应用通过 `Action::Launch` 启动：`.lnk`/`.url` 使用 ShellExecute（`open` crate），`.exe` 直接启动并以其所在目录为工作目录；不再走普通文件的 `OpenPath` 分支。
+- 应用通过 `Action::Launch` 启动：`.lnk`/`.url` 使用 ShellExecute（`open` crate），`.exe` 直接启动并以其所在目录为工作目录；不再走普通文件的 `OpenPath` 分支。未指定工作目录的启动项统一以用户主目录（`%USERPROFILE%`）作为工作目录，而不是继承 Kestrel 自己的当前目录。
 - 应用图标通过 `SHGetFileInfoW` + `GetIconInfo` + `GetDIBits` 提取为 32×32 RGBA PNG，保存在 `cache/app-icons/<hash>.png`；首次扫描并行提取（COM 按调用线程初始化），之后启动直接复用缓存。没有可用图标的条目回退到统一的类型图标块。
 - 搜索结果排序：计算器、系统命令和命中的收藏作为优先层；应用与文件按相关度分数统一排序（同等相关度下应用略优先），应用显示名称/本地化名称/拼音权重高于关键词、描述与桌面文件名、可执行文件名等路径派生文本，连续文件名匹配优先于路径中的分散匹配，跨词/跨翻译的弱子序列会被过滤，使用频率与最近使用只提供较小加成。系统命令（锁屏、睡眠、清空回收站、重新加载、重建索引、退出）支持宽松关键词匹配（如 `trash`、`empty`、`lock s`），命中后排在应用和文件前面；精确关键词（`lock`、`sleep`、`emptytrash`、`quit` 等）优先展示，同时保留下方仍匹配的应用/文件；收藏命中的普通查询排在应用之前。
 - 文件索引在 Windows 上跳过 `.lnk`/`.url` 快捷方式，避免桌面和开始菜单快捷方式作为普通文件与应用程序重复出现。

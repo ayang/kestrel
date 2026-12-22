@@ -1,5 +1,138 @@
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+/// Upper bound on remembered environment variables (Kestrel only records a
+/// handful of GUI-session variables).
+const MAX_PRESERVED_CHILD_ENV: usize = 32;
+
+/// Variables that describe Kestrel's own session (set by Kestrel for its GUI
+/// backend, or by the desktop that launched Kestrel) and must never be handed
+/// to child processes.
+const KESTREL_INTERNAL_ENV: &[&str] = &[
+    "KESTREL_WAYLAND_SESSION",
+    "KESTREL_XWAYLAND_WINDOW",
+    "GIO_LAUNCHED_DESKTOP_FILE",
+    "GIO_LAUNCHED_DESKTOP_FILE_PID",
+    "XDG_ACTIVATION_TOKEN",
+    "DESKTOP_STARTUP_ID",
+];
+
+type PreservedEnv = Vec<(OsString, Option<OsString>)>;
+
+static PRESERVED_CHILD_ENV: OnceLock<Mutex<PreservedEnv>> = OnceLock::new();
+
+fn preserved_child_env() -> std::sync::MutexGuard<'static, PreservedEnv> {
+    PRESERVED_CHILD_ENV
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Remember the current value of an environment variable Kestrel is about to
+/// change for its own process (for example `WAYLAND_DISPLAY` when the window
+/// runs under XWayland). Children spawned later receive the remembered value
+/// instead of Kestrel's modified one. The first recorded value wins, so a
+/// later call can never replace the desktop session's value with a modified
+/// one.
+pub fn preserve_environment_for_children(key: &str) {
+    if key.is_empty() {
+        return;
+    }
+    let mut preserved = preserved_child_env();
+    if preserved.len() >= MAX_PRESERVED_CHILD_ENV
+        || preserved
+            .iter()
+            .any(|(existing, _)| existing.as_os_str() == OsStr::new(key))
+    {
+        return;
+    }
+    preserved.push((OsString::from(key), std::env::var_os(key)));
+}
+
+/// Configure a child process so it starts like an application launched by the
+/// desktop itself: with the environment the session gave Kestrel (before
+/// Kestrel rewrote GUI variables for its own window), without Kestrel's
+/// internal markers, and in a predictable working directory instead of
+/// Kestrel's own directory.
+pub fn prepare_child_command(command: &mut Command, cwd: Option<&Path>) {
+    {
+        let preserved = preserved_child_env();
+        for (key, value) in preserved.iter() {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+    }
+    for key in KESTREL_INTERNAL_ENV {
+        command.env_remove(key);
+    }
+    let directory = match cwd {
+        Some(directory) => Some(directory.to_path_buf()),
+        None => {
+            let home = crate::platform::paths::home_dir();
+            home.is_dir().then_some(home)
+        }
+    };
+    if let Some(directory) = directory {
+        #[cfg(unix)]
+        {
+            if directory.is_absolute() {
+                command.env("PWD", directory.as_os_str());
+            } else {
+                // An inherited `PWD` would point at Kestrel's directory.
+                command.env_remove("PWD");
+            }
+        }
+        command.current_dir(&directory);
+    }
+}
+
+/// Wait for an `open`-style launcher to either finish or keep running. A
+/// launcher still running after the timeout is considered successful and is
+/// reaped in the background; an early nonzero exit lets the caller try the
+/// next candidate, matching the `open` crate's detached semantics.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wait_for_launcher(child: &mut Child, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                return if status.success() {
+                    Ok(true)
+                } else {
+                    Err(std::io::Error::other(format!(
+                        "launcher exited with {status}"
+                    )))
+                };
+            }
+            None => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
+            }
+        }
+    }
+}
+
+/// Reap a detached child in the background so long-running launchers do not
+/// accumulate as zombies and the UI thread never blocks on them.
+fn reap_in_background(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("kestrel-child-reaper".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
 
 /// Find an executable on PATH. This does not spawn a shell and is cheap enough
 /// to use while checking which optional helpers are available.
@@ -34,11 +167,61 @@ pub fn command_exists(program: &str) -> bool {
 
 /// Open a file, folder, application bundle or URL with the platform handler.
 pub fn open_path(path: &Path) -> Result<(), String> {
-    open::that_detached(path).map_err(|error| format!("Could not open {}: {error}", path.display()))
+    open_detached(path.as_os_str())
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    open::that_detached(url).map_err(|error| format!("Could not open URL: {error}"))
+    open_detached(OsStr::new(url)).map_err(|error| format!("Could not open URL: {error}"))
+}
+
+fn open_detached(target: &OsStr) -> Result<(), String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        open_detached_linux(target)
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        open::that_detached(target).map_err(|error| error.to_string())
+    }
+}
+
+/// Open a target through the desktop launchers with the sanitized child
+/// environment. `open::that_detached` cannot configure the launcher's
+/// environment, so the same launcher list from the `open` crate is spawned
+/// here instead.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_detached_linux(target: &OsStr) -> Result<(), String> {
+    const LAUNCHER_FAILURE_CHECK_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_millis(250);
+    let mut first_error: Option<String> = None;
+    for mut command in open::commands(target) {
+        prepare_child_command(&mut command, None);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let outcome = match command.spawn() {
+            Ok(mut child) => match wait_for_launcher(&mut child, LAUNCHER_FAILURE_CHECK_TIMEOUT) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    reap_in_background(child);
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            },
+            Err(error) => Err(error.to_string()),
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "no application launcher is available".to_string()))
 }
 
 /// Reveal a file in the platform file manager, falling back to opening its
@@ -46,13 +229,15 @@ pub fn open_url(url: &str) -> Result<(), String> {
 pub fn reveal_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let status = Command::new("open")
+        let mut command = Command::new("open");
+        command
             .arg("-R")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        prepare_child_command(&mut command, None);
+        let status = command.status();
         return match status {
             Ok(status) if status.success() => Ok(()),
             _ => open_path(path.parent().unwrap_or(path)),
@@ -63,14 +248,18 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
         // Spawn and return immediately: explorer.exe may take a while to
         // forward the request to the running shell, and the UI must stay
         // responsive.
-        let spawned = Command::new("explorer.exe")
+        let mut command = Command::new("explorer.exe");
+        command
             .arg(format!("/select,{}", path.display()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(_) => Ok(()),
+            .stderr(Stdio::null());
+        prepare_child_command(&mut command, None);
+        match command.spawn() {
+            Ok(child) => {
+                reap_in_background(child);
+                Ok(())
+            }
             Err(_) => open_path(path.parent().unwrap_or(path)),
         }
     }
@@ -93,13 +282,15 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
             ("nemo", vec![path.display().to_string()]),
         ] {
             if command_exists(program) {
-                let spawned = Command::new(program)
+                let mut command = Command::new(program);
+                command
                     .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                if spawned.is_ok() {
+                    .stderr(Stdio::null());
+                prepare_child_command(&mut command, None);
+                if let Ok(child) = command.spawn() {
+                    reap_in_background(child);
                     return Ok(());
                 }
             }
@@ -114,45 +305,55 @@ pub fn reveal_path(path: &Path) -> Result<(), String> {
 pub fn open_with(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let spawned = Command::new("rundll32.exe")
+        let mut command = Command::new("rundll32.exe");
+        command
             .arg("shell32.dll,OpenAs_RunDLL")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(_) => Ok(()),
+            .stderr(Stdio::null());
+        prepare_child_command(&mut command, None);
+        match command.spawn() {
+            Ok(child) => {
+                reap_in_background(child);
+                Ok(())
+            }
             Err(_) => open_path(path),
         }
     }
     #[cfg(target_os = "macos")]
     {
         let script = "on run argv\nset f to POSIX file (item 1 of argv)\ntell application \"Finder\" to open f using (choose application)\nend run";
-        let spawned = Command::new("osascript")
+        let mut command = Command::new("osascript");
+        command
             .arg("-e")
             .arg(script)
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        return match spawned {
-            Ok(_) => Ok(()),
+            .stderr(Stdio::null());
+        prepare_child_command(&mut command, None);
+        match command.spawn() {
+            Ok(child) => {
+                reap_in_background(child);
+                Ok(())
+            }
             Err(_) => open_path(path),
-        };
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if command_exists("mimeopen") {
-            let spawned = Command::new("mimeopen")
+            let mut command = Command::new("mimeopen");
+            command
                 .args(["-a", "--"])
                 .arg(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            if spawned.is_ok() {
+                .stderr(Stdio::null());
+            prepare_child_command(&mut command, None);
+            if let Ok(child) = command.spawn() {
+                reap_in_background(child);
                 return Ok(());
             }
         }
@@ -169,9 +370,7 @@ pub fn launch(program: &str, args: &[String], cwd: Option<&Path>) -> Result<(), 
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+    prepare_child_command(&mut command, cwd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -189,10 +388,13 @@ pub fn launch(program: &str, args: &[String], cwd: Option<&Path>) -> Result<(), 
         // empty console window from flashing up.
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not launch {program}: {error}"))
+    match command.spawn() {
+        Ok(child) => {
+            reap_in_background(child);
+            Ok(())
+        }
+        Err(error) => Err(format!("Could not launch {program}: {error}")),
+    }
 }
 
 /// Quote a single shell word (used for the selected shell path in the wrapper).
@@ -315,14 +517,20 @@ fn launch_in_terminal_linux(
     let shell = resolve_unix_shell(configured_shell)?;
     let script = terminal_shell_script(&shell, command);
     let args = unix_terminal_args(&program, &shell, &script);
-    Command::new(&program)
+    let mut terminal = Command::new(&program);
+    terminal
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open terminal `{program}`: {error}"))
+        .stderr(Stdio::null());
+    prepare_child_command(&mut terminal, None);
+    match terminal.spawn() {
+        Ok(child) => {
+            reap_in_background(child);
+            Ok(())
+        }
+        Err(error) => Err(format!("Could not open terminal `{program}`: {error}")),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -350,15 +558,21 @@ fn launch_in_terminal_macos(
         escape(&app),
         escape(&command_line)
     );
-    Command::new("osascript")
+    let mut terminal = Command::new("osascript");
+    terminal
         .arg("-e")
         .arg(applescript)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open terminal: {error}"))
+        .stderr(Stdio::null());
+    prepare_child_command(&mut terminal, None);
+    match terminal.spawn() {
+        Ok(child) => {
+            reap_in_background(child);
+            Ok(())
+        }
+        Err(error) => Err(format!("Could not open terminal: {error}")),
+    }
 }
 
 #[cfg(windows)]
@@ -485,12 +699,18 @@ fn launch_in_terminal_windows(
         }
         None => (shell, shell_args),
     };
-    Command::new(&program)
+    let mut terminal_command = Command::new(&program);
+    terminal_command
         .args(&args)
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open terminal `{program}`: {error}"))
+        .creation_flags(CREATE_NEW_CONSOLE);
+    prepare_child_command(&mut terminal_command, None);
+    match terminal_command.spawn() {
+        Ok(child) => {
+            reap_in_background(child);
+            Ok(())
+        }
+        Err(error) => Err(format!("Could not open terminal `{program}`: {error}")),
+    }
 }
 
 /// Launch an explicit user command in an external terminal emulator, or open an
@@ -601,5 +821,101 @@ mod tests {
         assert!(wt.contains(&"/K".to_string()));
         let powershell = windows_shell_args("powershell.exe", Some("ping example.com"));
         assert_eq!(powershell[0], "-NoExit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_environment_restores_preserved_value() {
+        let key = format!("KESTREL_TEST_PRESERVED_ENV_{}", std::process::id());
+        std::env::set_var(&key, "session-value");
+        preserve_environment_for_children(&key);
+        std::env::set_var(&key, "kestrel-modified");
+
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!("printf '%s' \"${{{key}}}\""));
+        prepare_child_command(&mut command, None);
+        let output = command.output().expect("sh should run");
+        std::env::remove_var(&key);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "session-value");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_environment_drops_kestrel_session_markers() {
+        std::env::set_var("KESTREL_XWAYLAND_WINDOW", "1");
+        std::env::set_var("GIO_LAUNCHED_DESKTOP_FILE", "kestrel.desktop");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf '%s|%s' \"$KESTREL_XWAYLAND_WINDOW\" \"$GIO_LAUNCHED_DESKTOP_FILE\"");
+        prepare_child_command(&mut command, None);
+        let output = command.output().expect("sh should run");
+        std::env::remove_var("KESTREL_XWAYLAND_WINDOW");
+        std::env::remove_var("GIO_LAUNCHED_DESKTOP_FILE");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "|");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_working_directory_prefers_explicit_directory() {
+        let dir = std::env::temp_dir().join(format!("kestrel-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let expected = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("pwd -P");
+        prepare_child_command(&mut command, Some(&dir));
+        let output = command.output().expect("sh should run");
+        let _ = std::fs::remove_dir_all(&dir);
+        let actual = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_working_directory_defaults_to_home() {
+        let home = crate::platform::paths::home_dir();
+        if !home.is_dir() {
+            return;
+        }
+        let expected = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("pwd -P");
+        prepare_child_command(&mut command, None);
+        let output = command.output().expect("sh should run");
+        let actual = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_child_gets_preserved_environment_and_no_session_markers() {
+        let key = format!("KESTREL_TEST_LAUNCH_ENV_{}", std::process::id());
+        std::env::set_var(&key, "session-value");
+        preserve_environment_for_children(&key);
+        std::env::set_var(&key, "kestrel-modified");
+        let output_file =
+            std::env::temp_dir().join(format!("kestrel-launch-env-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&output_file);
+        let script = format!(
+            "printf '%s|%s' \"${{{key}}}\" \"${{KESTREL_XWAYLAND_WINDOW}}\" > '{}'",
+            output_file.display()
+        );
+        std::env::set_var("KESTREL_XWAYLAND_WINDOW", "1");
+        let launched = launch("sh", &["-c".to_string(), script], None);
+        std::env::remove_var("KESTREL_XWAYLAND_WINDOW");
+        std::env::remove_var(&key);
+        launched.expect("launch sh");
+        let mut content = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&output_file) {
+                if !text.is_empty() {
+                    content = text;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&output_file);
+        assert_eq!(content, "session-value|");
     }
 }

@@ -93,6 +93,9 @@ fn prefer_xwayland_for_window() {
     if x11rb::connect(None).is_err() {
         return;
     }
+    // The window backend needs XWayland, but applications Kestrel launches
+    // must still see the desktop's Wayland session.
+    kestrel::platform::open::preserve_environment_for_children("WAYLAND_DISPLAY");
     std::env::set_var("KESTREL_WAYLAND_SESSION", "1");
     std::env::set_var("KESTREL_XWAYLAND_WINDOW", "1");
     std::env::remove_var("WAYLAND_DISPLAY");
@@ -111,6 +114,9 @@ fn ensure_x11_input_method_environment() {
     let current = std::env::var("XMODIFIERS").unwrap_or_default();
     let servers = x11_xim_servers();
     if let Some(modifier) = choose_x11_xim_modifier(&current, &servers) {
+        // `XMODIFIERS` is only rewritten for Kestrel's own XIM connection;
+        // child processes keep the value from the desktop session.
+        kestrel::platform::open::preserve_environment_for_children("XMODIFIERS");
         std::env::set_var("XMODIFIERS", modifier);
     }
 }
