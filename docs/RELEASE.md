@@ -54,6 +54,32 @@ bash scripts/package-macos.sh
 
 说明：macOS 应用包使用 `dev.kestrel.Kestrel` bundle id，会尝试生成 `kestrel.icns` 并做 ad-hoc 签名；没有 Developer ID 签名或 notarization。macOS 代码路径尚未在真机上验证，打包成功不等于 macOS 上已验证可用。
 
+## 生成新版本
+
+`scripts/new-release.sh` 用于一次性完成版本号升级、检查、提交和打标签，并可选推送到 GitHub，推送标签后由 `.github/workflows/release.yml` 自动构建各平台安装包并创建 GitHub Release：
+
+```bash
+# 查看将要发生什么（不修改文件）
+bash scripts/new-release.sh --dry-run patch
+
+# 升级补丁/次版本/主版本，或指定明确版本
+bash scripts/new-release.sh patch
+bash scripts/new-release.sh 0.2.0
+
+# 检查通过后提交并打 v<version> 标签；加 --push 直接推送以触发 GitHub Release
+bash scripts/new-release.sh patch --push
+```
+
+脚本会：
+
+1. 检查 Git 工作区必须干净、当前不在 detached HEAD、存在 `origin` 远程，并校验新版本大于 `Cargo.toml` 当前版本、对应标签尚未存在（`--push` 时还会检查远程标签）；
+2. 同步更新 `Cargo.toml` 与 `Cargo.lock` 中的 `kestrel` 版本号；
+3. 依次运行 `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`（测试使用临时 `KESTREL_*` 目录隔离）；任一步失败会自动恢复 `Cargo.toml`/`Cargo.lock` 并退出；
+4. 提交 `release: v<version>` 并创建带注释的标签 `v<version>`；
+5. 使用 `--push` 时推送当前分支和标签；标签推送会触发 GitHub Actions 的 `Release` 工作流，自动生成各平台安装包、`SHA256SUMS` 与 GitHub Release。
+
+可用参数：`--dry-run`（只校验并打印计划）、`--skip-checks`（跳过检查步骤）、`--push`（推送分支与标签）、`-h`/`--help`。不带 `--push` 时脚本只做本地修改、提交和打标签，不会访问远程仓库，并打印后续推送命令。
+
 ## 发布到 GitHub Release
 
 ### 方式一：推送版本标签触发自动发布

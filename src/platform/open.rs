@@ -51,13 +51,64 @@ pub fn preserve_environment_for_children(key: &str) {
     preserved.push((OsString::from(key), std::env::var_os(key)));
 }
 
+/// When the desktop session is Wayland but Kestrel's own environment has no
+/// `WAYLAND_DISPLAY` (for example Kestrel was started from a terminal that
+/// inherited an environment stripped by an older Kestrel build), recover the
+/// compositor socket from `$XDG_RUNTIME_DIR`. Wayland-first applications such
+/// as WebKitGTK/Tauri apps crash when they fall back to X11 while EGL still
+/// expects Wayland.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_wayland_display_in(runtime: &Path, session_is_wayland: bool) -> Option<OsString> {
+    use std::os::unix::fs::FileTypeExt;
+
+    if !session_is_wayland {
+        return None;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(runtime).ok()?.take(256).flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("wayland-") || name.ends_with(".lock") {
+            continue;
+        }
+        if entry
+            .file_type()
+            .map(|kind| kind.is_socket())
+            .unwrap_or(false)
+        {
+            candidates.push(name.to_string());
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().next().map(OsString::from)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn recover_wayland_display() -> Option<OsString> {
+    let session_wayland = std::env::var("XDG_SESSION_TYPE")
+        .map(|value| value.trim().eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    if runtime.is_empty() {
+        return None;
+    }
+    find_wayland_display_in(Path::new(&runtime), session_wayland)
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn recover_wayland_display() -> Option<OsString> {
+    None
+}
+
 /// Configure a child process so it starts like an application launched by the
 /// desktop itself: with the environment the session gave Kestrel (before
 /// Kestrel rewrote GUI variables for its own window), without Kestrel's
 /// internal markers, and in a predictable working directory instead of
 /// Kestrel's own directory.
 pub fn prepare_child_command(command: &mut Command, cwd: Option<&Path>) {
-    {
+    let child_wayland_display = {
         let preserved = preserved_child_env();
         for (key, value) in preserved.iter() {
             match value {
@@ -68,6 +119,19 @@ pub fn prepare_child_command(command: &mut Command, cwd: Option<&Path>) {
                     command.env_remove(key);
                 }
             }
+        }
+        match preserved
+            .iter()
+            .find(|(key, _)| key.as_os_str() == OsStr::new("WAYLAND_DISPLAY"))
+        {
+            Some((_, Some(value))) => Some(value.clone()),
+            Some((_, None)) => None,
+            None => std::env::var_os("WAYLAND_DISPLAY").filter(|value| !value.is_empty()),
+        }
+    };
+    if child_wayland_display.is_none() {
+        if let Some(display) = recover_wayland_display() {
+            command.env("WAYLAND_DISPLAY", display);
         }
     }
     for key in KESTREL_INTERNAL_ENV {
@@ -884,6 +948,26 @@ mod tests {
         let output = command.output().expect("sh should run");
         let actual = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
         assert_eq!(actual, expected);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn wayland_display_is_recovered_from_runtime_socket() {
+        let dir = std::env::temp_dir().join(format!("kestrel-wayland-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let listener =
+            std::os::unix::net::UnixListener::bind(dir.join("wayland-test0")).expect("bind socket");
+        let _ = std::fs::write(dir.join("wayland-test0.lock"), b"");
+        let _ = std::fs::write(dir.join("not-a-socket"), b"");
+
+        assert_eq!(
+            find_wayland_display_in(&dir, true),
+            Some(OsString::from("wayland-test0"))
+        );
+        assert_eq!(find_wayland_display_in(&dir, false), None);
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
